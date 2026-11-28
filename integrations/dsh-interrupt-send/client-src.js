@@ -197,7 +197,9 @@ export function mount(React, slots, remoteSession, sessions) {
     const running = useSession(value => value.running)
     const pending = useSession(value => value.pendingSubmissions || [])
     const inbox = useProjection('inbox')
-    const queue = inbox?.['next-turn'] || []
+    // The composer is the user's outbox. Agent messages remain in the inbox
+    // and are rendered by DSH's conversation transcript once consumed.
+    const queue = (inbox?.['next-turn'] || []).filter(row => row.source?.kind === 'user')
     const [busy, setBusy] = React.useState(null)
     const [notice, setNotice] = React.useState('')
     const [editing, setEditing] = React.useState(null)
@@ -205,9 +207,8 @@ export function mount(React, slots, remoteSession, sessions) {
     const locked = React.useRef(false)
     const admitted = new Set(queue.map(row => row.source?.rpcId).filter(Boolean))
     const sending = pending.filter(row => row.placement === 'queued' && !admitted.has(row.requestId))
-    const userCount = queue.filter(row => row.source?.kind === 'user').length + sending.length
-    const updateCount = queue.length + sending.length - userCount
-    if (!queue.length && !sending.length) return null
+    const userCount = queue.length + sending.length
+    if (!userCount) return h('style', null, '[data-queue-dock]{display:none!important}')
     const action = async (row, kind, content) => {
       if (locked.current) return
       const face = sessions.binding(sessionId)?.session
@@ -244,23 +245,15 @@ export function mount(React, slots, remoteSession, sessions) {
     },
       h('style', null, '[data-queue-dock]{display:none!important}[data-dsh-queued-actions] button:enabled:hover{background:var(--dsw-alias-interactive-bg-hover)}[data-dsh-queued-actions] button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary)}[data-dsh-queued-actions] .dsh-queued-row{display:flex;align-items:center;gap:6px;min-height:32px;flex-wrap:wrap}[data-dsh-queued-actions] .dsh-queued-preview{flex:1 1 120px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;padding:0 4px}'),
       h('style', null, `
-        [data-dsh-queued-actions] summary:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
         @container (max-width:420px){[data-dsh-queued-actions] .dsh-queued-preview{flex-basis:100%;padding:2px 4px}}
-        @media (pointer:coarse){[data-dsh-queued-actions] :is(summary,button){min-height:40px!important}}
+        @media (pointer:coarse){[data-dsh-queued-actions] button{min-height:40px!important}}
       `),
       userCount ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', padding: '0 4px 3px' } },
         `${userCount} ${userCount === 1 ? 'message' : 'messages'} queued`) : null,
-      updateCount ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', padding: '0 4px 3px' } },
-        `${updateCount} agent ${updateCount === 1 ? 'update' : 'updates'} for the next step`) : null,
       ...queue.map(row => {
         const content = row.content || []
         const text = content.filter(block => block.type === 'text').map(block => block.text).join('')
         const attachments = content.filter(block => block.type !== 'text').length
-        const mutable = row.source?.kind === 'user'
-        if (!mutable) return h('details', { key: row.id, style: { fontSize: 13, padding: '0 4px' } },
-          h('summary', { style: { minHeight: 30, lineHeight: '30px', cursor: 'pointer' } }, 'View queued update'),
-          h('p', { tabIndex: 0, style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
-            maxHeight: '7lh', overflow: 'auto', margin: '0 0 8px 12px' } }, text || 'Attached update'))
         return h('div', { key: row.id, className: 'dsh-queued-row' },
           editing?.id === row.id
             ? h('input', { 'aria-label': 'Edit queued message', value: editing.text, onChange: event => setEditing({id:row.id,text:event.target.value}), style:{flex:'1 1 180px',minWidth:80,padding:'5px 8px',font:'inherit',fontSize:13,border:'1px solid var(--dsw-alias-border-l2)',borderRadius:6,color:'var(--dsw-alias-label-primary)',background:'var(--dsw-specific-input-major)'} })
