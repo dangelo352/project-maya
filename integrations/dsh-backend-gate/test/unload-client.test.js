@@ -284,7 +284,7 @@ test('parked Qwen truthfully shows RAM residency and keeps full unload available
   assert.equal(view.disabled, false)
   assert.equal(view.label, 'Qwen: ready in RAM')
   assert.match(view.title, /Qwen weights in RAM for fast resume/)
-  assert.match(view.title, /Maya and Hyperinkling fall back to cold unload/)
+  assert.match(view.title, /prefetches Maya’s weights into the Windows file cache/)
   assert.equal(unloadView(snapshot('parked'), { notice: { kind: 'success', mode: 'full', at: 100 }, now: 101 }).label, 'Qwen: ready in RAM')
   assert.equal(unloadView(snapshot('unloaded'), { notice: { kind: 'success', mode: 'full', at: 100 }, now: 101 }).label, 'Fully unloaded · model RAM released')
 })

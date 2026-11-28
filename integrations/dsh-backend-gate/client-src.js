@@ -56,6 +56,23 @@ export function prefillView(snapshot) {
   }
 }
 
+export function compactionProgress(phase, snapshot, rate) {
+  if (phase === 'saving-summary') return { label: 'Saving conversation summary' }
+  if (snapshot?.scopedActivity !== true || snapshot.statusUnavailable) {
+    return { label: 'Compacting · waiting for summary progress' }
+  }
+  const prefill = prefillView(snapshot)
+  if (prefill) return { prefill, label: prefill.label.replace(/^Prefill/, 'Compacting · reading') }
+  const activity = snapshot.backendStatus?.activity
+  const generating = activity?.state === 'generating'
+  const tps = rate?.state === 'live' && Number.isFinite(rate.tps) && rate.tps > 0 ? rate.tps : null
+  if (generating || (!activity && tps !== null)) {
+    const count = Number.isFinite(activity?.generated) ? ` · ${activity.generated.toLocaleString('en-US')} tokens` : ''
+    return { label: `Compacting · writing summary${count}${tps === null ? '' : ` · ${tps.toFixed(1)} TPS`}` }
+  }
+  return { label: 'Compacting · preparing summary' }
+}
+
 export function canStopForSwitch(snapshot, sessionId) {
   return snapshot?.sessionId === sessionId
     && snapshot?.phase === 'waiting-for-active-request'
@@ -177,7 +194,8 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
 
     const compacting = compaction && ['compacting', 'saving-summary'].includes(compaction.phase)
     const recentCompaction = compaction?.finishedAt && clock - compaction.finishedAt < 5000
-    const prefill = running && !compacting && !recentCompaction ? prefillView(snapshot) : null
+    const progress = compacting ? compactionProgress(compaction.phase, snapshot, rate) : null
+    const prefill = compacting ? progress.prefill : running && !recentCompaction ? prefillView(snapshot) : null
     const visible = prefill || compacting || recentCompaction || (snapshot?.sessionId === sessionId && (!snapshot.observed || running || snapshot.phase === 'loading'))
     if (!visible) return null
 
@@ -216,12 +234,12 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
     }
 
     const textColor = failed ? 'var(--danger, #ef6262)' : 'var(--dsw-alias-label-primary)'
-    const phaseLabel = compacting ? (phase === 'saving-summary' ? 'Saving conversation summary' : 'Compacting conversation') : phase === 'compacted' ? 'Compaction finished' : phase === 'compaction-error' ? 'Compaction failed' : prefill ? prefill.label : serving ? (rate?.state === 'live' && Number.isFinite(rate.tps) && !['idle', 'unknown'].includes(status.backendStatus?.activity?.state) ? `Engine generating - ${rate.tps.toFixed(1)} tokens/sec` : 'Model ready - waiting for generation') : (phaseLabels[phase] || 'Waiting for backend status')
+    const phaseLabel = compacting ? progress.label : phase === 'compacted' ? 'Compaction finished' : phase === 'compaction-error' ? 'Compaction failed' : prefill ? prefill.label : serving ? (rate?.state === 'live' && Number.isFinite(rate.tps) && !['idle', 'unknown'].includes(status.backendStatus?.activity?.state) ? `Engine generating - ${rate.tps.toFixed(1)} tokens/sec` : 'Model ready - waiting for generation') : (phaseLabels[phase] || 'Waiting for backend status')
     const duration = compaction && (compacting || recentCompaction) ? (compaction.finishedAt || clock) - compaction.startedAt : done || failed ? Math.max(0, (status.finishedAt || Date.now()) - (status.startedAt || Date.now())) : elapsed
 
     return h('div', {
       'data-maya-model-switch': phase, role: 'status', 'aria-live': 'polite',
-      title: status.error || prefill?.title || `${phaseLabel}${compacting ? ' - preserving conversation context' : `. Engine token readings are shared across sessions.`}`,
+      title: compacting ? phaseLabel : status.error || prefill?.title || `${phaseLabel}. Engine token readings are shared across sessions.`,
       style: { display: 'flex', alignItems: 'center', gap: 8, minHeight: 22,
         width: '100%', maxWidth: 'var(--dsh-composer-card-max-width)', boxSizing: 'border-box',
         padding: '0 12px', margin: '0 auto 3px', fontFamily: 'var(--dsw-font-family)',
@@ -241,7 +259,7 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
           style: { width: 42, height: 3, borderRadius: 4, overflow: 'hidden', flex: '0 0 auto', background: 'var(--dsw-alias-border-l2)' },
         }, h('i', { style: { display: 'block', width: '38%', height: '100%', background: 'var(--dsw-alias-state-business-primary)', animation: 'maya-switch-travel 1.45s ease-in-out infinite' } })) : null,
       h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-        status.error ? `Load failed: ${status.error}` : phaseLabel),
+        !compacting && status.error ? `Load failed: ${status.error}` : phaseLabel),
       (compacting || !status.observed) ? h('span', { style: { marginLeft: 'auto', flex: '0 0 auto', fontVariantNumeric: 'tabular-nums' } }, elapsedLabel(compacting ? clock - compaction.startedAt : duration)) : null,
     )
   }

@@ -504,6 +504,8 @@ export class BackendGate {
 
   async statusSnapshot(sessionId) {
     const current = this.switchStatus
+    const scopedActivity = backend => Boolean(sessionId && this.currentBackend === backend
+      && this.activeRequests === 1 && this.activeSessions.get(String(sessionId)) === 1)
     if (current && sessionId && current.sessionId !== sessionId) return null
     if (!current || (current.finishedAt && Date.now() - current.finishedAt > 12000)) {
       for (const backend of Object.keys(BACKEND_URLS)) {
@@ -514,6 +516,7 @@ export class BackendGate {
             sessionId: String(sessionId ?? ''), backend,
             model: status.model || backend, phase: status.state === 'loading' ? 'loading' : 'serving',
             startedAt: Date.now(), updatedAt: Date.now(), backendStatus: status, observed: true,
+            scopedActivity: scopedActivity(backend),
           }
         } catch { /* An unavailable backend cannot report a lifecycle state. */ }
       }
@@ -527,6 +530,7 @@ export class BackendGate {
     try { backend = await this.clients.status(current.backend, 1800) } catch { /* the phase remains visible while the backend is starting */ }
     return {
       ...current,
+      scopedActivity: scopedActivity(current.backend),
       blockingSessionIds: current.phase === 'waiting-for-active-request'
         ? [...this.activeSessions.keys()] : [],
       backendStatus: summarizeBackendStatus(current.backend, backend),
@@ -689,6 +693,9 @@ export function summarizeBackendStatus(name, status) {
       activity = { state: live.state }
       for (const key of ['prompt_read', 'prompt_total', 'prompt_reused', 'prefill_tok_s_mean']) {
         activity[key] = Number.isFinite(live[key]) && live[key] >= 0 ? live[key] : null
+      }
+      if (live.state === 'generating' && Number.isFinite(live.generated) && live.generated >= 0) {
+        activity.generated = live.generated
       }
     }
     return {
