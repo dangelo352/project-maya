@@ -321,3 +321,15 @@ test('native menu exposes normal and full actions with shared locking and explic
     } finally { ui.cleanup() }
   }
 })
+
+test('a capable host offers explicit interruption during inference and locks only while unloading', async () => {
+  const view = unloadView(snapshot('ready', { activeRequests: 1, supportsInterrupt: true }))
+  assert.equal(view.disabled, false)
+  assert.equal(view.interrupt, true)
+  assert.match(view.label, /stops active local DSH work/)
+  assert.equal(unloadView(snapshot('ready', { supportsInterrupt: true, unload: { phase: 'interrupting' } })).disabled, true)
+  await requestLocalModels(async (_, options) => {
+    assert.deepEqual(JSON.parse(options.body), { backend: 'all', mode: 'normal', interrupt: true })
+    return response({ ok: true, status: 'unloaded' })
+  }, { unload: true, interrupt: true, csrfToken: 'passed-nonce' })
+})

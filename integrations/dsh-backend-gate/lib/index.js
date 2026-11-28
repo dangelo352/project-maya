@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { createLocalModelHandler, LOCAL_MODEL_ROUTE } from './local-model-control.js?warm-resume=20261127'
+import { createLocalModelHandler, LOCAL_MODEL_ROUTE } from './local-model-control.js?interrupt-unload=20261128'
 import { createMayaPrefetch } from './maya-prefetch.js'
 
 const execFileAsync = promisify(execFile)
@@ -375,6 +375,8 @@ export class BackendGate {
     this.selectionRevision = 0
     this.switchStatus = null
     this.activeSessions = new Map()
+    this.pendingSessions = new Map()
+    this.interruptingUnload = false
   }
 
   backendFor(provider) {
@@ -457,6 +459,7 @@ export class BackendGate {
 
   /** Preload the selected local model before the next prompt, keeping the same GPU handoff lock as llm/stream. */
   async selectModel({ provider, model, sessionId }) {
+    if (this.interruptingUnload) return
     const target = this.backendFor(provider)
     const revision = ++this.selectionRevision
     if (!target || !model) {
@@ -541,9 +544,17 @@ export class BackendGate {
 
   async acquire(provider, sessionId, model) {
     if (this.backendFor(provider) === null) return () => {}
+    if (this.interruptingUnload) throw new Error('Local inference stopped for model unload.')
+    const key = sessionId == null ? '' : String(sessionId)
     this.pendingRequests += 1
+    if (key) this.pendingSessions.set(key, (this.pendingSessions.get(key) ?? 0) + 1)
     try { return await this.acquireLease(provider, sessionId, model) }
-    finally { this.pendingRequests -= 1 }
+    finally {
+      this.pendingRequests -= 1
+      const remaining = (this.pendingSessions.get(key) ?? 0) - 1
+      if (remaining > 0) this.pendingSessions.set(key, remaining)
+      else this.pendingSessions.delete(key)
+    }
   }
 
   async acquireLease(provider, sessionId, model) {
@@ -551,6 +562,7 @@ export class BackendGate {
     if (target === null) return () => {}
 
     for (;;) {
+      if (this.interruptingUnload) throw new Error('Local inference stopped for model unload.')
       if (this.transitioning || (this.currentBackend !== target && this.activeRequests > 0)) {
         await this.waitForChange()
         continue
@@ -574,6 +586,7 @@ export class BackendGate {
       }
         if (this.currentBackend === target) await this.clients.ensure?.(target, model)
         else await this.transition(target, undefined, model)
+        if (this.interruptingUnload) throw new Error('Local inference stopped for model unload.')
         if (showRequestLoad) this.updateSwitch('ready', { finishedAt: Date.now() })
         this.activeRequests += 1
         this.addActiveSession(sessionId)
@@ -616,10 +629,44 @@ export class BackendGate {
       unload: { ...this.manualUnload }, backends }
   }
 
-  async unloadIdle(backend = 'all', sessionId, mode = 'normal') {
+  async interruptAndUnload(sessionId, mode, stopSessions) {
+    if (this.interruptingUnload || this.manualUnload.phase === 'unloading')
+      throw Object.assign(new Error('A model unload is already in progress.'), { code: 'busy' })
+    this.interruptingUnload = true
+    ++this.selectionRevision
+    this.switchStatus = null
+    this.manualUnload = { phase: 'interrupting', startedAt: Date.now(), mode }
+    try {
+      const sessions = new Set([...this.activeSessions.keys(), ...this.pendingSessions.keys()])
+      const activeOwned = [...this.activeSessions.values()].reduce((sum, count) => sum + count, 0)
+      if (activeOwned !== this.activeRequests)
+        throw Object.assign(new Error('Some local inference is outside an attached DSH session.'), { code: 'busy' })
+      if (sessionId) sessions.add(sessionId)
+      stopSessions([...sessions])
+      this.notify()
+      const deadline = Date.now() + 25_000
+      for (;;) {
+        try {
+          return await this.unloadIdle('all', sessionId, mode, true)
+        } catch (error) {
+          if (error?.code !== 'busy' || Date.now() >= deadline) throw error
+          this.manualUnload = { ...this.manualUnload, phase: 'interrupting' }
+          await new Promise(resolve => setTimeout(resolve, 250))
+        }
+      }
+    } catch (error) {
+      this.manualUnload = { ...this.manualUnload, phase: 'error', error: error.message, finishedAt: Date.now() }
+      throw error
+    } finally {
+      this.interruptingUnload = false
+      this.notify()
+    }
+  }
+
+  async unloadIdle(backend = 'all', sessionId, mode = 'normal', afterInterrupt = false) {
     if (backend !== 'all' && !Object.hasOwn(BACKEND_URLS, backend)) throw Object.assign(new Error('Unknown local backend.'), { code: 'invalid_backend' })
     if (!['normal', 'full'].includes(mode)) throw Object.assign(new Error('Invalid unload mode.'), { code: 'invalid_mode' })
-    if (this.activeRequests > 0 || this.pendingRequests > 0 || this.transitioning) {
+    if (this.activeRequests > 0 || this.pendingRequests > 0 || this.transitioning || (this.interruptingUnload && !afterInterrupt)) {
       throw Object.assign(new Error('Local inference or a model switch is active. Wait for it to finish before unloading.'), { code: 'busy' })
     }
     // Acquire synchronously before any backend probe; new requests must wait for this handoff.
@@ -801,7 +848,16 @@ export function apply(ctx, config = {}) {
       path: LOCAL_MODEL_ROUTE,
       methods: ['GET', 'POST'],
       requestBody: 'buffered',
-      fetch: createLocalModelHandler(gate),
+      fetch: createLocalModelHandler(gate, {
+        stopSessions(ids) {
+          const agents = connectionCtx.get('agents')
+          if (!agents) throw new Error('DSH session control is unavailable.')
+          const attached = ids.map(id => agents.get(id)).filter(Boolean)
+          if (ids.some(id => gate.activeSessions.has(id) && !agents.get(id)))
+            throw Object.assign(new Error('A busy local session could not be attached for stopping.'), { code: 'busy' })
+          for (const agent of attached) agent.cancel({ kind: 'user' }, { keepInbox: true })
+        },
+      }),
     }), 'Local model unload controls')
   })
   return gate

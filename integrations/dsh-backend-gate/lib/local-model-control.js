@@ -18,7 +18,7 @@ function sameOrigin(request) {
   } catch { return false }
 }
 
-export function createLocalModelHandler(gate, { csrfToken = randomBytes(32).toString('base64url') } = {}) {
+export function createLocalModelHandler(gate, { csrfToken = randomBytes(32).toString('base64url'), stopSessions } = {}) {
   const expected = Buffer.from(csrfToken)
   const validToken = request => {
     const supplied = Buffer.from(request.headers.get('x-dsh-csrf-token') ?? '')
@@ -26,7 +26,7 @@ export function createLocalModelHandler(gate, { csrfToken = randomBytes(32).toSt
   }
   return async request => {
     if (new URL(request.url).search) return json({ ok: false, error: 'invalid_query' }, 400)
-    if (request.method === 'GET') return json({ ...await gate.localStatusSnapshot(), csrfToken })
+    if (request.method === 'GET') return json({ ...await gate.localStatusSnapshot(), csrfToken, supportsInterrupt: typeof stopSessions === 'function' })
     if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'GET, POST' } })
     if (!sameOrigin(request)) return json({ ok: false, error: 'same_origin_required' }, 403)
     if (!validToken(request)) return json({ ok: false, error: 'csrf_token_required', message: 'Refresh model status before unloading.' }, 403)
@@ -38,13 +38,20 @@ export function createLocalModelHandler(gate, { csrfToken = randomBytes(32).toSt
       body = JSON.parse(text)
     } catch { return json({ ok: false, error: 'invalid_json' }, 400) }
     if (!body || typeof body !== 'object' || Array.isArray(body)
-      || Object.keys(body).some(key => !['backend', 'sessionId', 'mode'].includes(key))
+      || Object.keys(body).some(key => !['backend', 'sessionId', 'mode', 'interrupt'].includes(key))
       || (Object.hasOwn(body, 'backend') && typeof body.backend !== 'string')
       || !BACKENDS.has(body.backend ?? 'all')
       || (Object.hasOwn(body, 'mode') && !['normal', 'full'].includes(body.mode))
+      || (Object.hasOwn(body, 'interrupt') && (typeof body.interrupt !== 'boolean'
+        || (body.interrupt && (!stopSessions || (body.backend ?? 'all') !== 'all'))))
       || (body.sessionId !== undefined && (typeof body.sessionId !== 'string' || body.sessionId.length > 256)))
       return json({ ok: false, error: 'invalid_request' }, 400)
-    try { return json(await gate.unloadIdle(body.backend ?? 'all', body.sessionId, body.mode ?? 'normal')) }
+    try {
+      const mode = body.mode ?? 'normal'
+      return json(body.interrupt
+        ? await gate.interruptAndUnload(body.sessionId, mode, stopSessions)
+        : await gate.unloadIdle(body.backend ?? 'all', body.sessionId, mode))
+    }
     catch (error) {
       const busy = error?.code === 'busy'
       return json({ ok: false, error: busy ? 'busy' : 'unload_failed', message: error?.message ?? String(error),

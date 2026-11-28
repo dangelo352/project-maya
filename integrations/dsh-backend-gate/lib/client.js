@@ -332,7 +332,7 @@ var noticeDurationMs = 15e3;
 var unloadSlot = "conversation.input.model.options";
 var localBackends = /* @__PURE__ */ new Set(["qwen", "maya", "hyperinkling"]);
 var warning = "Unload all local GPU models. Unloading clears the active prompt cache. Normal unload keeps Qwen weights in RAM for fast resume and prefetches Maya\u2019s weights into the Windows file cache when memory permits. Fully unload stops engines and background prefetch. Windows reclaims file cache as needed. New requests and goals may reload models.";
-async function requestLocalModels(fetchImpl, { sessionId, signal, unload = false, mode = "normal", csrfToken } = {}) {
+async function requestLocalModels(fetchImpl, { sessionId, signal, unload = false, mode = "normal", interrupt = false, csrfToken } = {}) {
   const freshToken = async () => {
     const snapshot = await requestLocalModels(fetchImpl, { signal });
     if (typeof snapshot.csrfToken !== "string" || !snapshot.csrfToken.trim()) {
@@ -344,7 +344,7 @@ async function requestLocalModels(fetchImpl, { sessionId, signal, unload = false
   if (unload) {
     const token = typeof csrfToken === "string" && csrfToken.trim() ? csrfToken : await freshToken();
     options.headers = { "Content-Type": "application/json", "x-dsh-csrf-token": token };
-    options.body = JSON.stringify({ backend: "all", mode, ...sessionId ? { sessionId } : {} });
+    options.body = JSON.stringify({ backend: "all", mode, ...interrupt ? { interrupt: true } : {}, ...sessionId ? { sessionId } : {} });
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const response = await fetchImpl(localModelRoute, options);
@@ -370,7 +370,9 @@ async function requestLocalModels(fetchImpl, { sessionId, signal, unload = false
 function unloadView(snapshot, { inFlight = false, locked = false, notice = null, statusError = null, now = Date.now() } = {}) {
   const backends = (snapshot?.backends || []).filter((item) => localBackends.has(item.backend));
   const hidden = backends.length === 0 || backends.every((item) => ["offline", "unloaded"].includes(item.state) && !item.checkpointCache);
-  const busy = locked || inFlight || !!snapshot?.backendBusy || !!snapshot?.transitioning || snapshot?.unload?.phase === "unloading" || snapshot?.activeRequests > 0 || snapshot?.pendingRequests > 0;
+  const unloading = Boolean(inFlight || ["interrupting", "unloading"].includes(snapshot?.unload?.phase));
+  const busy = Boolean(locked || unloading || snapshot?.backendBusy || snapshot?.transitioning || snapshot?.activeRequests > 0 || snapshot?.pendingRequests > 0);
+  const interrupt = busy && !unloading && snapshot?.supportsInterrupt === true;
   const recent = notice && now - notice.at < noticeDurationMs ? notice : null;
   const success = recent?.kind === "success" && backends.every((item) => (recent.mode === "full" ? ["offline", "unloaded", "sleeping"] : ["offline", "unloaded", "sleeping", "parked"]).includes(item.state));
   const error = recent?.kind === "error" ? recent.message : statusError || (snapshot?.unload?.phase === "error" ? snapshot.unload.error || "Unload failed. Retry when idle." : null);
@@ -381,12 +383,13 @@ function unloadView(snapshot, { inFlight = false, locked = false, notice = null,
     return `${name2}: ${state}`;
   }).join(" \xB7 ");
   return {
-    visible: inFlight || !hidden || !!recent,
-    disabled: busy || !!statusError || !snapshot || hidden,
+    visible: unloading || interrupt || !hidden || !!recent,
+    disabled: busy && !interrupt || !!statusError || !snapshot || hidden && !interrupt,
+    interrupt,
     busy,
-    label: error ? `Unload unavailable: ${error}` : inFlight || snapshot?.unload?.phase === "unloading" ? "Unloading local models\u2026" : success && !backends.some((item) => item.state === "parked" || item.checkpointCache) ? recent.mode === "full" ? "Fully unloaded \xB7 model RAM released" : "Model unloaded \xB7 next request resumes or reloads" : states || "Local models unavailable",
+    label: error ? `Unload unavailable: ${error}` : unloading ? "Unloading local models\u2026" : interrupt ? "This stops active local DSH work." : success && !backends.some((item) => item.state === "parked" || item.checkpointCache) ? recent.mode === "full" ? "Fully unloaded \xB7 model RAM released" : "Model unloaded \xB7 next request resumes or reloads" : states || "Local models unavailable",
     error: !!error,
-    title: `${error ? `${error} ` : ""}${warning}${busy ? " Waiting for local backend work to finish." : ""}`
+    title: `${error ? `${error} ` : ""}${warning}${interrupt ? " This will stop active local DSH work." : ""}`
   };
 }
 function mountUnload(React2, slots, fetchImpl = fetch) {
@@ -450,7 +453,7 @@ function mountUnload(React2, slots, fetchImpl = fetch) {
       request.current = controller;
       setInFlight(mode);
       try {
-        await requestLocalModels(fetchImpl, { unload: true, mode, sessionId: sessionId || boundSessionId, signal: controller.signal, csrfToken: snapshot?.csrfToken });
+        await requestLocalModels(fetchImpl, { unload: true, mode, interrupt: view.interrupt, sessionId: sessionId || boundSessionId, signal: controller.signal, csrfToken: snapshot?.csrfToken });
         if (mounted.current) {
           setNotice({ kind: "success", mode, at: Date.now() });
           setStatusError(null);
@@ -496,7 +499,7 @@ function mountUnload(React2, slots, fetchImpl = fetch) {
         role: "menuitem",
         disabled: view.disabled,
         onClick: () => unload(mode),
-        "aria-label": mode === "full" ? "Fully unload \u2014 all local GPU backends; release model RAM" : "Unload model \u2014 all local GPU backends; prepare for reload",
+        "aria-label": view.interrupt ? mode === "full" ? "Stop local work and fully unload" : "Stop local work and unload model" : mode === "full" ? "Fully unload \u2014 all local GPU backends; release model RAM" : "Unload model \u2014 all local GPU backends; prepare for reload",
         "aria-busy": inFlight === mode,
         title: mode === "full" ? "Stop local engines and release model RAM. Next request cold loads the model." : view.title,
         style: {
@@ -513,7 +516,7 @@ function mountUnload(React2, slots, fetchImpl = fetch) {
           maxWidth: "100%",
           cursor: view.disabled ? "default" : "pointer"
         }
-      }, inFlight === mode ? "Unloading\u2026" : mode === "full" ? "Fully unload \xB7 release RAM" : "Unload model")),
+      }, inFlight === mode ? "Unloading\u2026" : view.interrupt ? mode === "full" ? "Stop work & fully unload" : "Stop work & unload" : mode === "full" ? "Fully unload \xB7 release RAM" : "Unload model")),
       h("span", { role: "status", "aria-live": "polite", style: {
         minWidth: 0,
         padding: "0 8px 4px",

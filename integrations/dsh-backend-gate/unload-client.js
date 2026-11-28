@@ -6,7 +6,7 @@ export const unloadSlot = 'conversation.input.model.options'
 const localBackends = new Set(['qwen', 'maya', 'hyperinkling'])
 const warning = 'Unload all local GPU models. Unloading clears the active prompt cache. Normal unload keeps Qwen weights in RAM for fast resume and prefetches Maya’s weights into the Windows file cache when memory permits. Fully unload stops engines and background prefetch. Windows reclaims file cache as needed. New requests and goals may reload models.'
 
-export async function requestLocalModels(fetchImpl, { sessionId, signal, unload = false, mode = 'normal', csrfToken } = {}) {
+export async function requestLocalModels(fetchImpl, { sessionId, signal, unload = false, mode = 'normal', interrupt = false, csrfToken } = {}) {
   const freshToken = async () => {
     const snapshot = await requestLocalModels(fetchImpl, { signal })
     if (typeof snapshot.csrfToken !== 'string' || !snapshot.csrfToken.trim()) {
@@ -18,7 +18,7 @@ export async function requestLocalModels(fetchImpl, { sessionId, signal, unload 
   if (unload) {
     const token = typeof csrfToken === 'string' && csrfToken.trim() ? csrfToken : await freshToken()
     options.headers = { 'Content-Type': 'application/json', 'x-dsh-csrf-token': token }
-    options.body = JSON.stringify({ backend: 'all', mode, ...(sessionId ? { sessionId } : {}) })
+    options.body = JSON.stringify({ backend: 'all', mode, ...(interrupt ? { interrupt: true } : {}), ...(sessionId ? { sessionId } : {}) })
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const response = await fetchImpl(localModelRoute, options)
@@ -43,8 +43,10 @@ export async function requestLocalModels(fetchImpl, { sessionId, signal, unload 
 export function unloadView(snapshot, { inFlight = false, locked = false, notice = null, statusError = null, now = Date.now() } = {}) {
   const backends = (snapshot?.backends || []).filter(item => localBackends.has(item.backend))
   const hidden = backends.length === 0 || backends.every(item => ['offline', 'unloaded'].includes(item.state) && !item.checkpointCache)
-  const busy = locked || inFlight || !!snapshot?.backendBusy || !!snapshot?.transitioning || snapshot?.unload?.phase === 'unloading'
-    || snapshot?.activeRequests > 0 || snapshot?.pendingRequests > 0
+  const unloading = Boolean(inFlight || ['interrupting', 'unloading'].includes(snapshot?.unload?.phase))
+  const busy = Boolean(locked || unloading || snapshot?.backendBusy || snapshot?.transitioning
+    || snapshot?.activeRequests > 0 || snapshot?.pendingRequests > 0)
+  const interrupt = busy && !unloading && snapshot?.supportsInterrupt === true
   const recent = notice && now - notice.at < noticeDurationMs ? notice : null
   // A fresh ready/loading state supersedes a previous success: a request may have reloaded it.
   const success = recent?.kind === 'success' && backends.every(item => (recent.mode === 'full' ? ['offline', 'unloaded', 'sleeping'] : ['offline', 'unloaded', 'sleeping', 'parked']).includes(item.state))
@@ -57,14 +59,15 @@ export function unloadView(snapshot, { inFlight = false, locked = false, notice 
     return `${name}: ${state}`
   }).join(' · ')
   return {
-    visible: inFlight || !hidden || !!recent,
-    disabled: busy || !!statusError || !snapshot || hidden,
+    visible: unloading || interrupt || !hidden || !!recent,
+    disabled: (busy && !interrupt) || !!statusError || !snapshot || (hidden && !interrupt),
+    interrupt,
     busy,
-    label: error ? `Unload unavailable: ${error}` : inFlight || snapshot?.unload?.phase === 'unloading'
-      ? 'Unloading local models…' : success && !backends.some(item => item.state === 'parked' || item.checkpointCache)
+    label: error ? `Unload unavailable: ${error}` : unloading
+      ? 'Unloading local models…' : interrupt ? 'This stops active local DSH work.' : success && !backends.some(item => item.state === 'parked' || item.checkpointCache)
         ? recent.mode === 'full' ? 'Fully unloaded · model RAM released' : 'Model unloaded · next request resumes or reloads' : states || 'Local models unavailable',
     error: !!error,
-    title: `${error ? `${error} ` : ''}${warning}${busy ? ' Waiting for local backend work to finish.' : ''}`,
+    title: `${error ? `${error} ` : ''}${warning}${interrupt ? ' This will stop active local DSH work.' : ''}`,
   }
 }
 
@@ -129,7 +132,7 @@ export function mountUnload(React, slots, fetchImpl = fetch) {
       request.current = controller
       setInFlight(mode)
       try {
-        await requestLocalModels(fetchImpl, { unload: true, mode, sessionId: sessionId || boundSessionId, signal: controller.signal, csrfToken: snapshot?.csrfToken })
+        await requestLocalModels(fetchImpl, { unload: true, mode, interrupt: view.interrupt, sessionId: sessionId || boundSessionId, signal: controller.signal, csrfToken: snapshot?.csrfToken })
         if (mounted.current) {
           // Poll the actual backend state: normal Qwen unload may park weights in RAM.
           setNotice({ kind: 'success', mode, at: Date.now() })
@@ -156,14 +159,16 @@ export function mountUnload(React, slots, fetchImpl = fetch) {
     },
     ...['normal', 'full'].map(mode => h('button', { key: mode, type: 'button', role: 'menuitem', disabled: view.disabled,
       onClick: () => unload(mode),
-      'aria-label': mode === 'full' ? 'Fully unload — all local GPU backends; release model RAM' : 'Unload model — all local GPU backends; prepare for reload',
+      'aria-label': view.interrupt ? (mode === 'full' ? 'Stop local work and fully unload' : 'Stop local work and unload model') : mode === 'full' ? 'Fully unload — all local GPU backends; release model RAM' : 'Unload model — all local GPU backends; prepare for reload',
       'aria-busy': inFlight === mode,
       title: mode === 'full' ? 'Stop local engines and release model RAM. Next request cold loads the model.' : view.title,
       style: { font: 'inherit', fontSize: 13, lineHeight: '20px', textAlign: 'left',
         color: view.disabled ? 'var(--dsw-alias-label-dimmed)' : mode === 'full' ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-label-primary)',
         border: 0, borderRadius: 'var(--dsw-radius-md)', padding: '7px 8px', minHeight: 34,
         width: '100%', maxWidth: '100%', cursor: view.disabled ? 'default' : 'pointer' },
-    }, inFlight === mode ? 'Unloading…' : mode === 'full' ? 'Fully unload · release RAM' : 'Unload model')),
+    }, inFlight === mode ? 'Unloading…' : view.interrupt
+      ? (mode === 'full' ? 'Stop work & fully unload' : 'Stop work & unload')
+      : mode === 'full' ? 'Fully unload · release RAM' : 'Unload model')),
     h('span', { role: 'status', 'aria-live': 'polite', style: { minWidth: 0, padding: '0 8px 4px',
       overflowWrap: 'anywhere', color: view.error ? 'var(--dsw-alias-state-error-primary)' : 'inherit' } }, view.label),
     h('style', null, '[data-maya-model-unload] button{background:transparent}[data-maya-model-unload] button:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}[data-maya-model-unload] button:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}'))

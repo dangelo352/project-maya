@@ -235,3 +235,31 @@ test('API rejects every invalid mode before gate dispatch', async () => {
   }
   assert.deepEqual(calls, [])
 })
+
+test('explicit interrupt stops both attached local sessions before unloading and fences incoming work', async () => {
+  const f = fixture()
+  const release = await f.gate.acquire('maya-local', 'active')
+  const pending = assert.rejects(f.gate.acquire('hyperqwen-local', 'queued'), /stopped for model unload/)
+  f.calls.length = 0
+  const handle = createLocalModelHandler(f.gate, { csrfToken: TEST_TOKEN, stopSessions(ids) {
+    assert.deepEqual(ids, ['active', 'queued', 'caller'])
+    f.calls.push(['cancel'])
+    release()
+  } })
+  const operation = handle(request({ interrupt: true, sessionId: 'caller', mode: 'full' }))
+  await pending
+  await assert.rejects(f.gate.acquire('maya-local', 'racing'), /stopped for model unload/)
+  assert.deepEqual(await (await operation).json(), { ok: true, status: 'unloaded', unloaded: ['maya'] })
+  assert.deepEqual(f.calls, [['cancel'], ['unload', 'maya']])
+  assert.equal(f.gate.interruptingUnload, false)
+  const resumed = await f.gate.acquire('hyperqwen-local', 'resumed')
+  resumed()
+})
+
+test('unload interruption requires authentication and all-local scope', async () => {
+  const f = fixture()
+  const handle = createLocalModelHandler(f.gate, { csrfToken: TEST_TOKEN, stopSessions() { assert.fail('must not stop') } })
+  assert.equal((await handle(request({ interrupt: true }, { headers: { 'x-dsh-csrf-token': 'bad' } }))).status, 403)
+  assert.equal((await handle(request({ interrupt: true, backend: 'maya' }))).status, 400)
+  assert.equal((await handle(request({ interrupt: 'true' }))).status, 400)
+})
