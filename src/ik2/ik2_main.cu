@@ -9087,6 +9087,11 @@ int main(int argc, char** argv) {
             for (auto& v : g_cnt_hist) v = 0;
             for (auto& v : g_src_hist) v = 0;
             bool cancelled = false;
+            // A fully evaluated chunk is valid state even if Stop arrives before the next chunk.
+            // The rollback uses the existing single-device snapshots and excludes borrowed/streamed KV.
+            const bool retain_cancelled_prefix = serve_maya && n_gpu == 1 && g_par == 1 &&
+                !g_kv_streaming && !g_lend.on && !g_tp;
+            size_t evaluated = L;
             g_lend.want = (int) ids.size();   // (KV lending: at the answer's first token)
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
@@ -9096,7 +9101,7 @@ int main(int argc, char** argv) {
                     const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), (int) ids.size(), bs);
                     for (size_t p0 = L; p0 < ids.size(); p0 += T_pass) {
                         beat("a prompt pass (the layer-major path)");
-                        if (g_cancel) {   // (a prompt half run: nothing of it is kept)
+                        if (g_cancel) {
                             cancelled = true;
                             break;
                         }
@@ -9105,6 +9110,7 @@ int main(int argc, char** argv) {
                         std::vector<float> lo;
                         forward_prefill_sup(M, ids.data() + p0, n, (int) p0, sub_chunk,
                                             last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp);
+                        evaluated = p0 + n;
                         if (last_c) last = std::move(lo);
                         if (serve_maya) {   // (read, total, ms, tok/s, reused)
                             const double ms = (now() - t0) * 1e3;
@@ -9117,7 +9123,7 @@ int main(int argc, char** argv) {
                 } else {
                     for (size_t p0 = L; p0 < ids.size(); p0 += chunk) {
                         beat("a prompt pass");
-                        if (g_cancel) {   // (a prompt half run: nothing of it is kept)
+                        if (g_cancel) {
                             cancelled = true;
                             break;
                         }
@@ -9131,6 +9137,7 @@ int main(int argc, char** argv) {
                             ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
                             if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
                         }
+                        evaluated = p0 + n;
                         if (serve_maya) {   // (read, total, ms, tok/s, reused: the page's live bar and prompt speed;
                                             //  the layer-major path above and --parallel print theirs, this path none)
                             const double ms = (now() - t0) * 1e3;
@@ -9142,7 +9149,17 @@ int main(int argc, char** argv) {
                 }
             }
             if (cancelled) {
-                reset();
+                if (!retain_cancelled_prefix) {
+                    reset();
+                } else if (evaluated > L) {
+                    hist.assign(ids.begin(), ids.begin() + evaluated);
+                    hist_sig.assign(sig.begin(), sig.begin() + evaluated);
+                    last.clear();  // Intermediate chunks do not produce final prompt logits.
+                    Snap& sn = snaps[snap_next];
+                    snap_next = (snap_next + 1) % (int) snaps.size();
+                    sn.pos = (int) evaluated;
+                    snap_copy(sn, true);
+                }
                 if (serve_maya) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d 0 0\n", ids.size(), (now() - t0) * 1e3, cached);
                 else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, now() - t0, 0.0);
                 std::fflush(stdout);
