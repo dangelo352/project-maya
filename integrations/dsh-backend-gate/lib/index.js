@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createLocalModelHandler, LOCAL_MODEL_ROUTE } from './local-model-control.js?interrupt-unload=20261128'
 import { createMayaPrefetch } from './maya-prefetch.js'
+import { installModelFamily } from './model-family.js?release=20261128'
 
 const execFileAsync = promisify(execFile)
 
@@ -375,6 +376,8 @@ export class BackendGate {
     this.selectionRevision = 0
     this.switchStatus = null
     this.activeSessions = new Map()
+    this.requestStreams = new Map()
+    this.checkRoute = () => {}
     this.pendingSessions = new Map()
     this.interruptingUnload = false
   }
@@ -507,6 +510,21 @@ export class BackendGate {
     }
   }
 
+  async requestStage(sessionId, backend) {
+    const stream = this.requestStreams.get(sessionId)
+    if (!stream || stream.backend !== backend) return undefined
+    if (stream.generating) return 'generating'
+    if (backend === 'maya' || this.activeRequests !== 1 || !this.clients.activity) return 'awaiting-output'
+    try {
+      const activity = await this.clients.activity(backend, 900)
+      if (this.requestStreams.get(sessionId) !== stream) return undefined
+      if (stream.generating) return 'generating'
+      if (activity.running === 1 && activity.waiting === 0) return 'processing-prompt'
+      if (activity.running === 0 && activity.waiting === 1) return 'queued'
+    } catch { /* A missing metric does not establish an engine phase. */ }
+    return 'awaiting-output'
+  }
+
   async statusSnapshot(sessionId) {
     const current = this.switchStatus
     const scopedActivity = backend => Boolean(sessionId && this.currentBackend === backend
@@ -522,6 +540,7 @@ export class BackendGate {
             model: status.model || backend, phase: status.state === 'loading' ? 'loading' : 'serving',
             startedAt: Date.now(), updatedAt: Date.now(), backendStatus: status, observed: true,
             scopedActivity: scopedActivity(backend),
+            requestStage: await this.requestStage(sessionId, backend),
           }
         } catch { /* An unavailable backend cannot report a lifecycle state. */ }
       }
@@ -536,6 +555,7 @@ export class BackendGate {
     return {
       ...current,
       scopedActivity: scopedActivity(current.backend),
+      requestStage: await this.requestStage(sessionId, current.backend),
       blockingSessionIds: current.phase === 'waiting-for-active-request'
         ? [...this.activeSessions.keys()] : [],
       backendStatus: summarizeBackendStatus(current.backend, backend),
@@ -563,6 +583,7 @@ export class BackendGate {
 
     for (;;) {
       if (this.interruptingUnload) throw new Error('Local inference stopped for model unload.')
+      this.checkRoute(provider, sessionId, model)
       if (this.transitioning || (this.currentBackend !== target && this.activeRequests > 0)) {
         await this.waitForChange()
         continue
@@ -587,6 +608,7 @@ export class BackendGate {
         if (this.currentBackend === target) await this.clients.ensure?.(target, model)
         else await this.transition(target, undefined, model)
         if (this.interruptingUnload) throw new Error('Local inference stopped for model unload.')
+        this.checkRoute(provider, sessionId, model)
         if (showRequestLoad) this.updateSwitch('ready', { finishedAt: Date.now() })
         this.activeRequests += 1
         this.addActiveSession(sessionId)
@@ -810,10 +832,22 @@ export function createSwitchStatusHandler(gate) {
 
 function guardedStream(gate, options, next) {
   return (async function* () {
-    const release = await gate.acquire(options.provider, options.sessionId, options.model)
+    const { provider, sessionId, model, signal } = options
+    const backend = gate.backendFor(provider)
+    if (!backend) { yield* next(); return }
+    signal?.throwIfAborted()
+    const release = await gate.acquire(provider, sessionId, model)
+    const stream = { backend, generating: false }
+    if (sessionId) gate.requestStreams.set(sessionId, stream)
     try {
-      yield* next()
+      signal?.throwIfAborted()
+      for await (const chunk of next()) {
+        if ((chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && chunk.text
+          || chunk.type === 'tool-call-delta' && (chunk.name || chunk.argumentsDelta)) stream.generating = true
+        yield chunk
+      }
     } finally {
+      if (gate.requestStreams.get(sessionId) === stream) gate.requestStreams.delete(sessionId)
       release()
     }
   })()
@@ -828,6 +862,7 @@ export function apply(ctx, config = {}) {
   }
   const gate = new BackendGate({ clients, aliases: config.aliases ?? BACKENDS, timeoutMs: config.timeoutMs, recordUnload })
   ctx.on('llm/stream', (options, next) => guardedStream(gate, options, next))
+  installModelFamily(ctx, gate)
   // The picker changes the session's route. Loading on selection can evict
   // a useful prefix even if the operator never sends to that model.
   if (config.preloadOnSelection === true) {

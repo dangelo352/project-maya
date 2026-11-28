@@ -10,7 +10,7 @@ const phaseLabels = {
   loading: 'Loading selected model',
   ready: 'Model is ready',
   error: 'Model switch failed',
-  serving: 'Model ready - waiting for generation',
+  serving: 'Model ready',
   'status-unavailable': 'Waiting for backend status - no engine reading available',
 }
 
@@ -41,6 +41,19 @@ export function observedSnapshot(data, sessionId, measured, now = Date.now()) {
   }
 }
 
+export function requestProgressLabel(snapshot, rate) {
+  if (snapshot?.statusUnavailable) return null
+  const activity = snapshot?.scopedActivity ? snapshot.backendStatus?.activity : null
+  if (snapshot?.requestStage === 'generating' || activity?.state === 'generating') {
+    return snapshot.scopedActivity && rate?.state === 'live' && Number.isFinite(rate.tps) && rate.tps > 0
+      ? `Generating · ${rate.tps.toFixed(1)} TPS` : 'Generating'
+  }
+  if (snapshot?.requestStage === 'queued') return 'Queued at model server'
+  if (snapshot?.requestStage === 'processing-prompt') return 'Processing prompt · waiting for first token'
+  if (snapshot?.requestStage === 'awaiting-output') return 'Waiting for first output'
+  return null
+}
+
 export function prefillView(snapshot) {
   const activity = snapshot?.backendStatus?.activity
   if (snapshot?.statusUnavailable || activity?.state !== 'reading') return null
@@ -67,10 +80,11 @@ export function compactionProgress(phase, snapshot, rate) {
   }
   const prefill = prefillView(snapshot)
   if (prefill) return { prefill, label: prefill.label.replace(/^Prefill/, 'Compacting · reading') }
+  if (snapshot.requestStage === 'processing-prompt') return { label: 'Compacting · reading conversation' }
   const activity = snapshot.backendStatus?.activity
-  const generating = activity?.state === 'generating'
+  const generating = activity?.state === 'generating' || snapshot.requestStage === 'generating'
   const tps = rate?.state === 'live' && Number.isFinite(rate.tps) && rate.tps > 0 ? rate.tps : null
-  if (generating || (!activity && tps !== null)) {
+  if (generating || (!activity && !snapshot.requestStage && tps !== null)) {
     const count = Number.isFinite(activity?.generated) ? ` · ${activity.generated.toLocaleString('en-US')} tokens` : ''
     return { label: `Compacting · writing summary${count}${tps === null ? '' : ` · ${tps.toFixed(1)} TPS`}` }
   }
@@ -238,7 +252,10 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
     }
 
     const textColor = failed ? 'var(--danger, #ef6262)' : 'var(--dsw-alias-label-primary)'
-    const phaseLabel = compacting ? progress.label : phase === 'compacted' ? 'Compaction finished' : phase === 'compaction-error' ? 'Compaction failed' : prefill ? prefill.label : serving ? (rate?.state === 'live' && Number.isFinite(rate.tps) && !['idle', 'unknown'].includes(status.backendStatus?.activity?.state) ? `Engine generating - ${rate.tps.toFixed(1)} tokens/sec` : 'Model ready - waiting for generation') : (phaseLabels[phase] || 'Waiting for backend status')
+    const requestLabel = running && (serving || phase === 'ready') ? requestProgressLabel(status, rate) : null
+    const phaseLabel = compacting ? progress.label : phase === 'compacted' ? 'Compaction finished'
+      : phase === 'compaction-error' ? 'Compaction failed' : prefill ? prefill.label
+        : requestLabel || phaseLabels[phase] || 'Waiting for backend status'
     const duration = compaction && (compacting || recentCompaction) ? (compaction.finishedAt || clock) - compaction.startedAt : done || failed ? Math.max(0, (status.finishedAt || Date.now()) - (status.startedAt || Date.now())) : elapsed
 
     return h('div', {

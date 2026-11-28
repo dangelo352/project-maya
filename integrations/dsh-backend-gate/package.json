@@ -18,7 +18,8 @@
     "./memory-controls-v7": "./lib/memory-controls-v7.js",
     "./memory-controls-v8": "./lib/memory-controls-v8.js",
     "./memory-controls-v9": "./lib/memory-controls-v9.js",
-    "./memory-controls-v10": "./lib/memory-controls-v10.js"
+    "./memory-controls-v10": "./lib/memory-controls-v10.js",
+    "./memory-controls-v11": "./lib/memory-controls-v11.js"
   },
   "scripts": {
     "bundle:client": "node ./scripts/bundle-client.mjs",

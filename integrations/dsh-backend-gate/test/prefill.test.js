@@ -204,19 +204,19 @@ for (const state of ['idle', 'unknown', undefined]) test(`ready waiting copy rep
     ui.render(); await settle()
     const tree = ui.render()
     const label = tree.children.find(child => child?.type === 'span')
-    assert.equal(label.children[0], 'Model ready - waiting for generation')
+    assert.equal(label.children[0], 'Model ready')
   } finally { ui.cleanup() }
 })
 
 
 for (const activity of [live({ state: 'generating' }), null]) test(`real decode TPS still displays (activity: ${activity?.state || 'unavailable'})`, async () => {
   const ui = host(async url => response(url === '/api/dsh-server-tps'
-    ? { state: 'live', tps: 162 } : snapshot(activity)))
+    ? { state: 'live', tps: 162 } : snapshot(activity, { scopedActivity: true, requestStage: 'generating' })))
   try {
     ui.render(); await settle()
     const tree = ui.render()
     const label = tree.children.find(child => child?.type === 'span')
-    assert.equal(label.children[0], 'Engine generating - 162.0 tokens/sec')
+    assert.equal(label.children[0], 'Generating \u00b7 162.0 TPS')
     assert.match(tree.props.title, /shared across sessions/)
     assert.equal(tree.children.some(child => child?.props?.role === 'progressbar'), false)
   } finally { ui.cleanup() }
