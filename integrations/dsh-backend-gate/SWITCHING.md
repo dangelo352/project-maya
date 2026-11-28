@@ -8,7 +8,7 @@ When a switch is waiting on active local-model work, the card offers an explicit
 
 ## Switch latency and GPU memory
 
-Model selection starts the handoff immediately. The gate waits for active streams, unloads the old GPU model, and loads the selected model. It keeps at most one model resident in GPU memory. A cold switch cannot be instantaneous without keeping the next model resident somewhere. Both servers stay available, and the operating system may retain recently read checkpoint pages in its filesystem cache. That cache uses system RAM, is opportunistic, and can be evicted under memory pressure.
+The next inference request starts the handoff by default. Merely selecting a model leaves the current GPU model and its prefix cache in place. The gate waits for active streams, unloads the old GPU model, and loads the requested model. Set `preloadOnSelection: true` only when model-picker preloading is preferred; that can displace a warm cache even if the selected model is never used. Host logs distinguish manual unload, inference handoff, and optional selection preload.
 
 Normal Qwen unload parks the initialized vLLM engine and weights in system RAM. Full unload stops the engine. Maya currently exits its inference engine on unload and starts it again when selected. See [Warm unload](WARM-UNLOAD.md) for measurements and prompt cache behavior.
 

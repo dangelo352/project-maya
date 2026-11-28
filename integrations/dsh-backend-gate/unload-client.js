@@ -4,7 +4,7 @@ export const noticeDurationMs = 15000
 // Declared by dsh-client-ui-model-selection/src/client/slots.ts and rendered in ModelSelect's root menu.
 export const unloadSlot = 'conversation.input.model.options'
 const localBackends = new Set(['qwen', 'maya', 'hyperinkling'])
-const warning = 'Unload all local GPU models. Normal unload keeps Qwen weights in RAM for fast resume and prefetches Maya’s weights into the Windows file cache when memory permits. Fully unload stops engines and background prefetch. Windows reclaims file cache as needed. New requests and goals may reload models.'
+const warning = 'Unload all local GPU models. Unloading clears the active prompt cache. Normal unload keeps Qwen weights in RAM for fast resume and prefetches Maya’s weights into the Windows file cache when memory permits. Fully unload stops engines and background prefetch. Windows reclaims file cache as needed. New requests and goals may reload models.'
 
 export async function requestLocalModels(fetchImpl, { sessionId, signal, unload = false, mode = 'normal', csrfToken } = {}) {
   const freshToken = async () => {

@@ -361,10 +361,11 @@ export function createBackendClients({
  * to overlap. Unknown initial state is reconciled from both live status APIs.
  */
 export class BackendGate {
-  constructor({ clients, aliases = BACKENDS, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  constructor({ clients, aliases = BACKENDS, timeoutMs = DEFAULT_TIMEOUT_MS, recordUnload = () => {} }) {
     this.clients = clients
     this.aliases = aliases
     this.timeoutMs = timeoutMs
+    this.recordUnload = recordUnload
     this.currentBackend = null
     this.activeRequests = 0
     this.pendingRequests = 0
@@ -398,7 +399,7 @@ export class BackendGate {
     return revision !== undefined && revision !== this.selectionRevision
   }
 
-  async releaseForSwitch(backend, revision, knownLoaded = false) {
+  async releaseForSwitch(backend, target, revision, knownLoaded = false) {
     if (this.clients.activity) {
       if (!knownLoaded && !await this.clients.loaded(backend, 5000)) return true
       const deadline = Date.now() + this.timeoutMs
@@ -414,6 +415,7 @@ export class BackendGate {
     }
     if (this.isStale(revision)) return false
     this.updateSwitch('unloading', { from: backend })
+    this.recordUnload(revision === undefined ? 'inference-switch' : 'selection-preload', backend, target)
     await this.clients.unload(backend)
     if (this.clients.released && !await this.clients.released(backend)) {
       throw new Error(`Could not verify that ${backend} released its model. The next model was not started.`)
@@ -428,7 +430,7 @@ export class BackendGate {
     for (const [backend, loaded] of states) {
       if (this.isStale(revision)) return false
       if (backend !== target && loaded) {
-        if (!await this.releaseForSwitch(backend, revision, true)) return false
+        if (!await this.releaseForSwitch(backend, target, revision, true)) return false
       }
     }
     if (this.isStale(revision)) return false
@@ -443,7 +445,7 @@ export class BackendGate {
       return this.reconcile(target, revision, model)
     } else {
       const previous = this.currentBackend
-      if (!await this.releaseForSwitch(previous, revision)) return false
+      if (!await this.releaseForSwitch(previous, target, revision)) return false
       this.currentBackend = null
       if (this.isStale(revision)) return false
       this.updateSwitch('loading')
@@ -641,6 +643,7 @@ export class BackendGate {
           throw Object.assign(new Error(`${target} is still processing or has queued work. Wait before unloading.`), { code: 'busy' })
       }
       for (const target of resident) {
+        this.recordUnload('manual-unload', target, mode)
         await this.clients.unload(target, mode)
         if (await this.clients.loaded(target, 5000)) throw new Error(`${target} still reports a resident model after unload.`)
         if (mode === 'full' && target === 'qwen'
@@ -772,12 +775,20 @@ function guardedStream(gate, options, next) {
 export function apply(ctx, config = {}) {
   const clients = createBackendClients(config)
   ctx.effect(() => clients.stopMayaPrefetch, 'Maya checkpoint cache warmer')
-  const gate = new BackendGate({ clients, aliases: config.aliases ?? BACKENDS, timeoutMs: config.timeoutMs })
+  const recordUnload = (cause, backend, destination) => {
+    try { ctx.logger('maya-backend-gate').info('Unload requested: %s %s → %s', cause, backend, destination) }
+    catch { /* A diagnostic must not block a model switch. */ }
+  }
+  const gate = new BackendGate({ clients, aliases: config.aliases ?? BACKENDS, timeoutMs: config.timeoutMs, recordUnload })
   ctx.on('llm/stream', (options, next) => guardedStream(gate, options, next))
-  ctx.on('session/event', (session, event) => {
-    if (event.type !== 'model/selection') return
-    void gate.selectModel({ ...event.data, sessionId: session.id })
-  })
+  // The picker changes the session's route. Loading on selection can evict
+  // a useful prefix even if the operator never sends to that model.
+  if (config.preloadOnSelection === true) {
+    ctx.on('session/event', (session, event) => {
+      if (event.type !== 'model/selection') return
+      void gate.selectModel({ ...event.data, sessionId: session.id })
+    })
+  }
   ctx.inject(['connection'], (connectionCtx) => {
     const registry = connectionCtx.connection.fetch
     connectionCtx.effect(() => registry.register({

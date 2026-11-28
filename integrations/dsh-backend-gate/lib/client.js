@@ -328,7 +328,7 @@ var pollIntervalMs = 4e3;
 var noticeDurationMs = 15e3;
 var unloadSlot = "conversation.input.model.options";
 var localBackends = /* @__PURE__ */ new Set(["qwen", "maya", "hyperinkling"]);
-var warning = "Unload all local GPU models. Normal unload keeps Qwen weights in RAM for fast resume and prefetches Maya\u2019s weights into the Windows file cache when memory permits. Fully unload stops engines and background prefetch. Windows reclaims file cache as needed. New requests and goals may reload models.";
+var warning = "Unload all local GPU models. Unloading clears the active prompt cache. Normal unload keeps Qwen weights in RAM for fast resume and prefetches Maya\u2019s weights into the Windows file cache when memory permits. Fully unload stops engines and background prefetch. Windows reclaims file cache as needed. New requests and goals may reload models.";
 async function requestLocalModels(fetchImpl, { sessionId, signal, unload = false, mode = "normal", csrfToken } = {}) {
   const freshToken = async () => {
     const snapshot = await requestLocalModels(fetchImpl, { signal });

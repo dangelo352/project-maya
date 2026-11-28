@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  BackendGate, BACKENDS, createBackendClients, createSwitchStatusHandler,
+  BackendGate, BACKENDS, apply, createBackendClients, createSwitchStatusHandler,
   summarizeBackendStatus,
 } from '../lib/index.js'
 
@@ -20,6 +20,18 @@ function clients(overrides = {}) {
     ...overrides,
   }
 }
+
+test('model selection leaves the resident cache alone by default', () => {
+  const configure = config => {
+    const hooks = new Map()
+    apply({ on: (event, handler) => hooks.set(event, handler), effect() {}, inject() {} }, config)
+    return hooks
+  }
+  const hooks = configure({})
+  assert.equal(hooks.has('llm/stream'), true)
+  assert.equal(hooks.has('session/event'), false)
+  assert.equal(configure({ preloadOnSelection: true }).has('session/event'), true)
+})
 
 test('same selected backend is a no-op and aliases map exactly', async () => {
   const io = clients()
