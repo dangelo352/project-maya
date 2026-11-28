@@ -72,4 +72,8 @@ void propose_times(double* submit_ms, double* wait_ms);
 /// VRAM it holds, bytes.
 size_t bytes(const Drafter* d);
 
+/// Device ranges that must survive switching away from an already-read prompt.
+struct CacheRange { void* address; size_t bytes; };
+void cache_ranges(Drafter* d, size_t tokens, std::vector<CacheRange>& ranges);
+
 }  // namespace ik2::draft

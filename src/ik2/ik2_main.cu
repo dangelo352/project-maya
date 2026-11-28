@@ -8812,6 +8812,92 @@ int main(int argc, char** argv) {
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         sctl.use_model = drafter != nullptr, sctl.use_lookup = g_lookup;
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
+        // Keep full-depth branches in CPU RAM. CUDA allocations, context geometry,
+        // and graphs remain unchanged. Only a divergent prompt pays for a copy.
+        struct ParkedPrompt {
+            std::vector<int> ids;
+            std::vector<uint64_t> signatures;
+            std::vector<float> logits;
+            std::vector<Snap> checkpoints;
+            std::vector<uint8_t> deviceState;
+            int next = 0;
+            bool ablation = false;
+            size_t bytes = 0;
+        };
+        std::list<ParkedPrompt> parked;
+        const char* host_cache_env = getenv("IK2_HOST_CACHE_MIB");
+        const size_t host_cache_budget = host_cache_env && serve_maya && n_gpu == 1 && g_par == 1 &&
+            !g_kv_streaming && !g_lend.on && !g_tp
+            ? (size_t) std::clamp(std::atoi(host_cache_env), 0, 32768) * 1048576 : 0;
+        if (host_cache_env && !host_cache_budget)
+            std::printf("NOTE host prompt cache disabled for this engine layout or budget\n");
+        auto device_ranges = [&](size_t tokens, const std::vector<Snap>& checkpoints) {
+            std::vector<ik2::draft::CacheRange> ranges;
+            const size_t conv[4] = {(size_t) KD, (size_t) KD, (size_t) C, (size_t) C};
+            for (auto& visit : M.V) {
+                const size_t bytes = std::min(tokens, (size_t) visit.kv_cap) * KD * kv_elem_b;
+                ranges.push_back({g_kv_fp8 ? (void*) visit.kc8 : visit.kc, bytes});
+                ranges.push_back({g_kv_fp8 ? (void*) visit.vc8 : visit.vc, bytes});
+                float* history[4] = {visit.h_k, visit.h_v, visit.h_attn, visit.h_mlp};
+                for (int j = 0; j < 4; ++j) ranges.push_back({history[j], 3 * conv[j] * sizeof(float)});
+            }
+            for (size_t i = 0; i < checkpoints.size(); ++i) {
+                if (checkpoints[i].pos < 0) continue;
+                for (size_t j = 0; j < snaps[i].h.size(); ++j)
+                    ranges.push_back({snaps[i].h[j], 3 * conv[j % 4] * sizeof(float)});
+            }
+            ik2::draft::cache_ranges(drafter, tokens, ranges);
+            return ranges;
+        };
+        auto transfer = [](const std::vector<ik2::draft::CacheRange>& ranges, std::vector<uint8_t>& state, bool save) {
+            if (cudaSetDevice(0) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return false;
+            size_t offset = 0;
+            for (const auto& range : ranges) {
+                if (range.bytes > state.size() - offset) return false;
+                if (range.bytes) {
+                    auto* host = state.data() + offset;
+                    const auto status = save
+                        ? cudaMemcpy(host, range.address, range.bytes, cudaMemcpyDeviceToHost)
+                        : cudaMemcpy(range.address, host, range.bytes, cudaMemcpyHostToDevice);
+                    if (status != cudaSuccess) return false;
+                }
+                offset += range.bytes;
+            }
+            return offset == state.size();
+        };
+        auto park_prompt = [&](size_t reserved) {
+            if (hist.size() < 2048) return;
+            const auto ranges = device_ranges(hist.size(), snaps);
+            size_t bytes = 0;
+            for (const auto& range : ranges) bytes += range.bytes;
+            size_t required = bytes + hist.size() * sizeof(int) + hist_sig.size() * sizeof(uint64_t)
+                              + last.size() * sizeof(float);
+            for (const auto& snap : snaps) {
+                for (const auto& kv : snap.kv_k) required += kv.size();
+                for (const auto& kv : snap.kv_v) required += kv.size();
+            }
+            if (required > host_cache_budget || reserved > host_cache_budget - required) return;
+            size_t held = reserved;
+            for (const auto& item : parked) held += item.bytes;
+            while (!parked.empty() && (parked.size() >= 2 || held > host_cache_budget - required)) {
+                held -= parked.back().bytes;
+                parked.pop_back();
+            }
+            const size_t available = host_ram_avail();
+            if (available < required + (8ull << 30)) return;
+            ParkedPrompt saved;
+            try {
+                saved.ids = hist;
+                saved.signatures = hist_sig;
+                saved.logits = last;
+                saved.checkpoints = snaps;
+                saved.deviceState.resize(bytes);
+                saved.next = snap_next;
+                saved.ablation = abl::loaded && abl::on[g_slot_cur];
+                saved.bytes = required;
+                if (transfer(ranges, saved.deviceState, true)) parked.push_front(std::move(saved));
+            } catch (const std::bad_alloc&) { /* Normal prefill can still proceed. */ }
+        };
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
@@ -8889,6 +8975,48 @@ int main(int argc, char** argv) {
             busy = true;
             g_wd_busy = true;
             beat("the request's start (its kept state)");
+            if (host_cache_budget) {
+                auto usable_prefix = [&](const auto& tokens, const auto& signatures, const auto& checkpoints,
+                                         const auto& logits, bool ablation) {
+                    const bool selected = abl::loaded && (abl_key >= 0 ? abl_key != 0 : abl::dflt);
+                    if (selected != ablation) return size_t(0);
+                    size_t common = 0;
+                    while (common < tokens.size() && common < ids.size() && tokens[common] == ids[common] &&
+                           (common < signatures.size() ? signatures[common] : 0) == sig[common]) ++common;
+                    if (common == tokens.size() && (common < ids.size() || !logits.empty())) return common;
+                    size_t best = 0;
+                    for (const auto& sn : checkpoints)
+                        if (sn.pos > 0 && (size_t) sn.pos <= common && (size_t) sn.pos < ids.size())
+                            best = std::max(best, (size_t) sn.pos);
+                    return best;
+                };
+                const size_t current = usable_prefix(hist, hist_sig, snaps, last, abl::loaded && abl::on[g_slot_cur]);
+                auto best = parked.end();
+                size_t best_prefix = current;
+                for (auto it = parked.begin(); it != parked.end(); ++it) {
+                    const size_t prefix = usable_prefix(it->ids, it->signatures, it->checkpoints, it->logits, it->ablation);
+                    if (prefix >= 2048 && prefix > best_prefix) best = it, best_prefix = prefix;
+                }
+                if (best != parked.end()) {
+                    auto saved = std::move(*best);
+                    parked.erase(best);
+                    park_prompt(saved.bytes);
+                    if (transfer(device_ranges(saved.ids.size(), saved.checkpoints), saved.deviceState, false)) {
+                        hist = std::move(saved.ids);
+                        hist_sig = std::move(saved.signatures);
+                        last = std::move(saved.logits);
+                        snaps = std::move(saved.checkpoints);
+                        snap_next = saved.next;
+                        if (abl::loaded) abl::on[g_slot_cur] = saved.ablation;
+                    } else {
+                        reset();
+                    }
+                } else {
+                    int checkpoint = 0;
+                    for (const auto& sn : snaps) checkpoint = std::max(checkpoint, sn.pos);
+                    if (current < (size_t) checkpoint && current < hist.size() / 2) park_prompt(0);
+                }
+            }
             if (seed >= 0) rng.seed((uint64_t) seed);
             const uint64_t req_salt = rng();   // (the request's noise for its windows' tokens: its seed's, or a new one)
             g_cancel = 0;

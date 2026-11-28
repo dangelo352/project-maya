@@ -1003,6 +1003,20 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
 size_t bytes(const Drafter* d) { return d->vram; }
 bool matrices_q8(const Drafter* d) { return d->q8; }
 bool context_fp8(const Drafter* d) { return d->kv8; }
+
+void cache_ranges(Drafter* d, size_t tokens, std::vector<CacheRange>& ranges) {
+    if (!d) return;
+    for (auto& layer : d->L) {
+        const size_t rows = std::min(tokens, (size_t) layer.cap);
+        const size_t width = layer.kc ? sizeof(float) : layer.kc16 ? sizeof(uint16_t) : sizeof(uint8_t);
+        const size_t bytes = rows * d->KV * 128 * width;
+        void* k = layer.kc ? (void*) layer.kc : layer.kc16 ? (void*) layer.kc16 : layer.kc8;
+        void* v = layer.vc ? (void*) layer.vc : layer.vc16 ? (void*) layer.vc16 : layer.vc8;
+        ranges.push_back({k, bytes});
+        ranges.push_back({v, bytes});
+    }
+    ranges.push_back({d->f_rnn, (size_t) d->C * sizeof(float)});
+}
 void destroy(Drafter* d) {
     if (!d) return;
     cudaStreamSynchronize(d->s);
