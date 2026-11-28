@@ -65,6 +65,9 @@ function elapsedLabel(ms) {
 function statusUrl(sessionId) {
   return `${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`;
 }
+function showSessionStatus(snapshot, sessionId, running) {
+  return snapshot?.sessionId === sessionId && (!snapshot.observed || running);
+}
 function observedSnapshot(data, sessionId, measured, now = Date.now()) {
   if (data?.sessionId === sessionId) return data;
   const state = data?.backendStatus?.state;
@@ -229,7 +232,7 @@ function mount(React2, slots, remoteSession, fetchImpl = fetch, sessions) {
     const recentCompaction = compaction?.finishedAt && clock - compaction.finishedAt < 5e3;
     const progress = compacting ? compactionProgress(compaction.phase, snapshot, rate) : null;
     const prefill = compacting ? progress.prefill : running && !recentCompaction ? prefillView(snapshot) : null;
-    const visible = prefill || compacting || recentCompaction || snapshot?.sessionId === sessionId && (!snapshot.observed || running || snapshot.phase === "loading");
+    const visible = prefill || compacting || recentCompaction || showSessionStatus(snapshot, sessionId, running);
     if (!visible) return null;
     const status = snapshot || {};
     const phase = compacting || recentCompaction ? compaction.phase : prefill ? "prefill" : status.phase;

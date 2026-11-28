@@ -1,6 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canStopForSwitch, statusUrl, observedSnapshot, prefillView } from '../client-src.js'
+import { canStopForSwitch, statusUrl, observedSnapshot, prefillView, showSessionStatus } from '../client-src.js'
+
+test('an idle chat does not show another chat loading a model', () => {
+  const shared = observedSnapshot({
+    sessionId: 'different', phase: 'loading', backendStatus: { state: 'loading' },
+  }, 'open', null)
+  assert.equal(showSessionStatus(shared, 'open', false), false)
+  assert.equal(showSessionStatus(shared, 'open', true), true)
+  assert.equal(showSessionStatus({ sessionId: 'open', phase: 'unloading' }, 'open', false), true)
+})
 
 test('client status polling stays scoped to the composer session', () => {
   assert.equal(statusUrl('session / one'), '/api/dsh-model-switch-status?sessionId=session%20%2F%20one')
