@@ -27,6 +27,7 @@
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
+#include "ik2_elastic_kv.hpp"
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -441,6 +442,10 @@ cudaStream_t g_kv_cs = nullptr;
 cudaEvent_t g_ring_ready[kKvRing] = {}, g_ring_done[kKvRing] = {};
 bool g_kv_streaming = false;               // any visit streamed (the token and block paths without their graphs)
 int g_depth = 0;            // IK2_DEPTH=N (CLI tests): the prompt placed at position N, the cache before it zeros
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+std::unique_ptr<ik2::ElasticKV> g_elastic_kv;
+size_t g_elastic_row_bytes = 0;
+#endif
 // the RAM the system has free now (bytes; 0 unknown)
 size_t host_ram_avail() {
 #ifdef _WIN32
@@ -7164,6 +7169,19 @@ int main(int argc, char** argv) {
         }
     }
     // the visits of a token and their state (FP8 E4M3 or FP16 KV; sliding layers ring-buffered in both CLI and --serve)
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    if (const char* elastic = getenv("IK2_ELASTIC_KV"); elastic && std::atoi(elastic)) {
+        // First implementation: resident single-user path only. Never lend unbacked KV to experts.
+        if (!serve_maya || n_gpu != 1 || g_par != 1 || !g_fast_want || g_kv_streaming || g_tp || g_depth)
+            die("IK2_ELASTIC_KV needs Windows single-GPU resident --serve, --parallel 1, no streaming or IK2_DEPTH");
+        g_elastic_kv = std::make_unique<ik2::ElasticKV>();
+        g_elastic_kv->init(0);
+        g_elastic_row_bytes = (size_t) KD * (g_kv_fp8 ? 1 : 2);
+    }
+#else
+    if (const char* elastic = getenv("IK2_ELASTIC_KV"); elastic && std::atoi(elastic))
+        die("IK2_ELASTIC_KV is currently implemented only for Windows NVIDIA");
+#endif
     M.V.resize(c.n_visit);
     for (int v = 0; v < c.n_visit; ++v) {
         Visit& Vi = M.V[v];
@@ -7203,7 +7221,16 @@ int main(int argc, char** argv) {
                     CU(cudaEventCreateWithFlags(&g_ring_done[s], cudaEventDisableTiming));
                 }
             }
-        } else if (g_kv_fp8) {
+        }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+        else if (g_elastic_kv && !Ly.sliding) {
+            void* k = g_elastic_kv->allocate((size_t) Vi.kv_cap * g_elastic_row_bytes);
+            void* v = g_elastic_kv->allocate((size_t) Vi.kv_cap * g_elastic_row_bytes);
+            if (g_kv_fp8) Vi.kc8 = (uint8_t*) k, Vi.vc8 = (uint8_t*) v;
+            else Vi.kc = (uint16_t*) k, Vi.vc = (uint16_t*) v;
+        }
+#endif
+        else if (g_kv_fp8) {
             Vi.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
             Vi.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
         } else {
@@ -7221,6 +7248,13 @@ int main(int argc, char** argv) {
         Vi.h_mlp = dalloc<float>(3 * C);
     }
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    if (g_elastic_kv) {
+        g_elastic_kv->ensure_rows(std::min(ctx, 8192), g_elastic_row_bytes);
+        std::printf("elastic KV: full context %d reserved, %.2f GiB physically backed at startup\n", ctx,
+                    g_elastic_kv->committed_bytes() / 1073741824.0);
+    }
+#endif
     M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
     if (g_dense_q8) {   // (a layer's largest; the head's logits go a token at a time over its blocks)
         g_w16_n = (2 * HD + 2 * KD + (size_t) c.H * c.d_rel) * C;
@@ -7725,6 +7759,12 @@ int main(int argc, char** argv) {
             CU(cudaStreamSynchronize(g_s));
             size_t fr_now = 0, tot_now = 0;
             CU(mem_info(&fr_now, &tot_now));
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            if (g_elastic_kv) {
+                const size_t future = g_elastic_kv->reserved_bytes() - g_elastic_kv->committed_bytes();
+                fr_now = fr_now > future ? fr_now - future : 0;
+            }
+#endif
             if (off_dr ? fr_now >= off_keep : (!g_fast_want || fr_now >= keep)) {
                 drafter = dr;
                 break;
@@ -7764,7 +7804,11 @@ int main(int argc, char** argv) {
     const size_t room = g_fast_want ? (size_t) 256 << 20
                       : g_off_want ? (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : 1024.0) << 20
                                    : (size_t) 2 << 30;
-    const size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room ? fr - room : (size_t) 0);
+    size_t future_kv = 0;
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    if (g_elastic_kv) future_kv = g_elastic_kv->reserved_bytes() - g_elastic_kv->committed_bytes();
+#endif
+    const size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room + future_kv ? fr - room - future_kv : (size_t) 0);
     EC.tp = g_tp ? d : -1;
     EC.tier_only = g_off_want && d == 0 && !(getenv("IK2_TIER_MIN") && std::atoi(getenv("IK2_TIER_MIN")));
     std::vector<double> off_value;   // (the offload path: the profile's picks an expert, the tier's pools sized by them)
@@ -8077,6 +8121,9 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
     }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    if (g_elastic_kv && !g_fast) die("elastic KV requires successful resident expert activation");
+#endif
     // the caches' counters, summed over the GPUs
     auto ec_sum = [&](auto f) {
         double v = 0;
@@ -8828,6 +8875,9 @@ int main(int argc, char** argv) {
         const char* host_cache_env = getenv("IK2_HOST_CACHE_MIB");
         const size_t host_cache_budget = host_cache_env && serve_maya && n_gpu == 1 && g_par == 1 &&
             !g_kv_streaming && !g_lend.on && !g_tp
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            && !g_elastic_kv
+#endif
             ? (size_t) std::clamp(std::atoi(host_cache_env), 0, 32768) * 1048576 : 0;
         if (host_cache_env && !host_cache_budget)
             std::printf("NOTE host prompt cache disabled for this engine layout or budget\n");
@@ -8898,6 +8948,23 @@ int main(int argc, char** argv) {
                 if (transfer(ranges, saved.deviceState, true)) parked.push_front(std::move(saved));
             } catch (const std::bad_alloc&) { /* Normal prefill can still proceed. */ }
         };
+        auto trim_elastic = [&]() {
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            if (g_elastic_kv) {
+                size_t live = hist.size();
+                for (const auto& snapshot : snaps)
+                    if (snapshot.pos > 0) live = std::max(live, (size_t) snapshot.pos);
+                try {
+                    g_elastic_kv->trim_rows(std::min((size_t) ctx, live + 8192), g_elastic_row_bytes);
+                    std::fprintf(stderr, "elastic KV: retained %zu tokens, physical %.2f GiB / reserved %.2f GiB\n",
+                                 live, g_elastic_kv->committed_bytes() / 1073741824.0,
+                                 g_elastic_kv->reserved_bytes() / 1073741824.0);
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "elastic KV trim: %s (live prefix retained)\n", error.what());
+                }
+            }
+#endif
+        };
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
@@ -8961,6 +9028,23 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            if (g_elastic_kv) {
+                // Transactional reservation before touching retained state: OOM rejects this request,
+                // not the engine or its warm prefix. Include the full allowed answer and verify window.
+                try {
+                    g_elastic_kv->ensure_rows(std::min((size_t) ctx, ids.size() + (size_t) max_new + kBlockMax),
+                                               g_elastic_row_bytes);
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "elastic KV growth refused: %s\n", error.what());
+                    if (!g_elastic_kv->healthy()) die("elastic KV driver cleanup failed; an engine restart is required");
+                    std::printf("ERR not enough GPU memory to grow KV for this request; close other GPU apps and retry\n"
+                                "DONE 0 %zu 0 0 cancel 0 0 0 0 0\n", ids.size());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+#endif
             g_img.clear();
             std::vector<uint64_t> sig(ids.size(), 0);
             if (!emb_path.empty()) {
@@ -9160,6 +9244,7 @@ int main(int argc, char** argv) {
                     sn.pos = (int) evaluated;
                     snap_copy(sn, true);
                 }
+                trim_elastic();
                 if (serve_maya) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d 0 0\n", ids.size(), (now() - t0) * 1e3, cached);
                 else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, now() - t0, 0.0);
                 std::fflush(stdout);
@@ -9365,6 +9450,7 @@ int main(int argc, char** argv) {
                             cached, ph1 - ph0, pn1 - pn0);
             else
                 std::printf("@END %s %zu %d %.3f %.3f\n", reason, ids.size(), cached, t1 - t0, now() - t1);
+            trim_elastic();
             std::fflush(stdout);
             busy = false;
             g_wd_busy = false;
