@@ -445,6 +445,13 @@ int g_depth = 0;            // IK2_DEPTH=N (CLI tests): the prompt placed at pos
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
 std::unique_ptr<ik2::ElasticKV> g_elastic_kv;
 size_t g_elastic_row_bytes = 0;
+bool elastic_kv_requested() {
+    if (const char* setting = getenv("IK2_ELASTIC_KV")) return std::atoi(setting) != 0;
+    wchar_t module[32768];
+    const DWORD n = GetModuleFileNameW(nullptr, module, (DWORD) (sizeof module / sizeof *module));
+    if (!n || n >= sizeof module / sizeof *module) return false;
+    return std::filesystem::exists(std::filesystem::path(module).parent_path() / "maya-elastic-kv.enabled");
+}
 #endif
 // the RAM the system has free now (bytes; 0 unknown)
 size_t host_ram_avail() {
@@ -7170,7 +7177,7 @@ int main(int argc, char** argv) {
     }
     // the visits of a token and their state (FP8 E4M3 or FP16 KV; sliding layers ring-buffered in both CLI and --serve)
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
-    if (const char* elastic = getenv("IK2_ELASTIC_KV"); elastic && std::atoi(elastic)) {
+    if (elastic_kv_requested()) {
         // First implementation: resident single-user path only. Never lend unbacked KV to experts.
         if (!serve_maya || n_gpu != 1 || g_par != 1 || !g_fast_want || g_kv_streaming || g_tp || g_depth)
             die("IK2_ELASTIC_KV needs Windows single-GPU resident --serve, --parallel 1, no streaming or IK2_DEPTH");
@@ -8123,6 +8130,7 @@ int main(int argc, char** argv) {
     }
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
     if (g_elastic_kv && !g_fast) die("elastic KV requires successful resident expert activation");
+    std::printf("INFO elastic_kv=%d\n", g_elastic_kv ? 1 : 0);
 #endif
     // the caches' counters, summed over the GPUs
     auto ec_sum = [&](auto f) {

@@ -5,6 +5,26 @@ but physically backs only the portion required for the current request. It
 does not change the model, FP8 format, context limit, or attention arithmetic.
 Sliding-window rings, the drafter, and work buffers keep their existing layout.
 
+## Easy mode switch
+
+With the patched executable installed, run `tools/Maya Adaptive KV.cmd` or
+`tools/Maya Standard KV.cmd`. They call `Switch-Maya-KV.ps1`, wait for a request
+boundary, and use the existing HTTP server to unload/load only the engine. The
+server stays up, so DSH does not spawn a competing server during the switch.
+The context is verified as 200,704 and the engine reports `elastic_kv=1` or `0`.
+Selecting the already active mode performs no reload.
+
+The switch uses `maya-elastic-kv.enabled` beside the executable. An explicit
+`IK2_ELASTIC_KV` environment value overrides that file; the deployment's standard
+config deliberately has no explicit override. The flag persists across normal
+DSH launches. Each actual mode change reloads once and loses the engine's warm
+prompt cache; ordinary adaptive growth/trim does neither.
+
+First installation uses `Switch-Maya-KV.ps1 -Mode Adaptive -InstallCandidate`.
+It preserves `maya-ik2.before-elastic-kv.exe`, installs the separate candidate only
+after successful unload, and restores the original on installation/load failure.
+Future switches need neither installation nor a DSH/server restart.
+
 The initial implementation supports Windows NVIDIA, one GPU, one conversation
 slot, resident experts, and the Maya engine protocol. Unsupported layouts fail
 at startup instead of quietly selecting a different memory policy. Host prompt
