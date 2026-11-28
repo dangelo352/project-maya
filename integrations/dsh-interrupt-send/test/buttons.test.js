@@ -10,8 +10,9 @@ function fixture() {
   const calls=[]
   const agent={status:'running',inbox:{nextTurn:[message],nextStep:[],remove(id){calls.push('remove');this.nextTurn=this.nextTurn.filter(x=>x.id!==id);this.nextStep=this.nextStep.filter(x=>x.id!==id)}},
     cancel(cause,options){calls.push(['cancel',cause,options]);if(goal.revision===oldAttemptRevision)goal.phase='paused';this.aborted=true},
-    steer(item){calls.push('wake');assert.equal(this.aborted,true);this.delivered=item},
+    followup(item){calls.push('wake');assert.equal(this.aborted,true);this.inbox.nextTurn.push(item)},
   }
+  agent.inbox.prepend = function (target, item) { assert.equal(target, 'next-turn'); this.nextTurn.unshift(item) }
   const ctx={agents:{get:()=>agent},goals:{get:()=>({...goal}),disarm:()=>{goal.activation='disarmed'},resume:(_,ref)=>{assert.equal(ref.revision,goal.revision);goal.revision++;goal.phase='active';goal.activation='armed'}}}
   ctx.get = name => name === 'goals' ? ctx.goals : undefined
   return {ctx,agent,goal,message,calls}
@@ -20,16 +21,33 @@ test('queued Override preserves goal, round count, message identity and attachme
   const s=fixture()
   const result=overrideStep(s.ctx,{sessionId:'session-one',itemId:'queued-one'})
   assert.equal(result.accepted,true)
-  assert.equal(s.agent.delivered,s.message)
+  assert.equal(s.agent.inbox.nextTurn[0],s.message)
+  assert.equal(result.pending,true)
   assert.equal(s.goal.phase,'active')
   assert.equal(s.goal.activation,'armed')
   assert.equal(s.goal.roundsStarted,12)
-  assert.deepEqual(s.calls,['remove',['cancel',{kind:'hook',reason:'user-step-override'},{keepInbox:true}],'wake'])
+  assert.deepEqual(s.calls,[['cancel',{kind:'hook',reason:'user-step-override'},{keepInbox:true}],'remove','wake'])
 })
 test('composer Override locates an already admitted message by request receipt',()=>{
   const s=fixture()
   overrideStep(s.ctx,{sessionId:'session-one',requestId:'receipt-one'})
-  assert.equal(s.agent.delivered,s.message)
+  assert.equal(s.agent.inbox.nextTurn[0],s.message)
+})
+test('Send now gives the selected item first place while an aborted activity drains', () => {
+  const s = fixture()
+  const previous = { id: 'previous', source: { kind: 'user' } }
+  const other = { id: 'other', source: { kind: 'user' } }
+  s.agent.inbox.nextTurn = [previous, s.message, other]
+  const result = overrideStep(s.ctx, { sessionId: 'session-one', itemId: s.message.id })
+  assert.deepEqual(s.agent.inbox.nextTurn, [s.message, previous, other])
+  assert.equal(result.pending, true)
+})
+test('Send now also cancels maintenance that reports public status idle', () => {
+  const s = fixture()
+  s.agent.status = 'idle'
+  overrideStep(s.ctx, { sessionId: 'session-one', itemId: s.message.id })
+  assert.equal(s.agent.aborted, true)
+  assert.equal(s.agent.inbox.nextTurn[0], s.message)
 })
 test('already consumed queued item cannot stop unrelated work or alter the goal',()=>{
   const s=fixture()

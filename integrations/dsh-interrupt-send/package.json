@@ -9,7 +9,8 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./package.json": "./package.json",
-    "./step-override": "./step-override.js"
+    "./step-override": "./step-override.js",
+    "./delivery-v2": "./delivery-v2.js"
   },
   "scripts": {
     "bundle:client": "node ./scripts/bundle-client.mjs"

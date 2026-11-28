@@ -148,7 +148,10 @@ export function mount(React, slots, remoteSession, sessions) {
           if (!result?.ok) throw new Error(result?.error?.message || 'DSH refused the new message.')
           let deliveryNotice = 'Message delivered.'
           if (face.getSnapshot().running) {
-            try { await requestStepOverride(sessionId, {requestId:submission.requestId}); deliveryNotice = 'Step overridden - goal continues.' }
+            try {
+              const receipt = await requestStepOverride(sessionId, { requestId: submission.requestId })
+              deliveryNotice = receipt.pending ? 'Override accepted. Waiting for the previous activity to stop.' : 'Override accepted.'
+            }
             catch (error) { deliveryNotice = `Message sent; step override unavailable: ${error.message}` }
           }
           if (sessionRef.current?.sessionId === sessionId && inputRef.current?.draft?.trim() === text) {
@@ -198,6 +201,7 @@ export function mount(React, slots, remoteSession, sessions) {
     const [busy, setBusy] = React.useState(null)
     const [notice, setNotice] = React.useState('')
     const [editing, setEditing] = React.useState(null)
+    const [overrideId, setOverrideId] = React.useState(null)
     const locked = React.useRef(false)
     const admitted = new Set(queue.map(row => row.source?.rpcId).filter(Boolean))
     const sending = pending.filter(row => row.placement === 'queued' && !admitted.has(row.requestId))
@@ -211,8 +215,13 @@ export function mount(React, slots, remoteSession, sessions) {
       setNotice('')
       try {
         if (kind === 'steer' || kind === 'override') {
-          await promoteQueuedMessage(face, row.id, kind === 'override', itemId => requestStepOverride(sessionId, {itemId}))
-          setNotice(kind === 'override' ? 'Current step overridden; goal continues.' : 'Queued message will be read after the current step.')
+          const receipt = await promoteQueuedMessage(face, row.id, kind === 'override', itemId => requestStepOverride(sessionId, {itemId}))
+          if (kind === 'override') {
+            setOverrideId(receipt?.pending ? row.id : null)
+            setNotice(receipt?.pending ? '' : 'Override accepted.')
+          } else {
+            setNotice('Queued message will be read after the current step.')
+          }
         } else {
           const result = await face.updateQueue(row.id, kind === 'edit'
             ? { kind: 'edit', content: [{ type: 'text', text: content }] }
@@ -248,11 +257,11 @@ export function mount(React, slots, remoteSession, sessions) {
           : mutable ? h(React.Fragment,null,
             control('Edit','Edit queued message',()=>setEditing({id:row.id,text}),busy!==null || attachments>0),
             control('Steer','Steer this queued message',()=>action(row,'steer'),busy!==null || !running),
-            control('Send now','Stop current step and send this queued message',()=>action(row,'override'),busy!==null || !running),
-            control('×','Remove queued message',()=>action(row,'remove'),busy!==null)) : null,
+            control(overrideId === row.id ? 'Waitingâ€¦' : 'Send now','Stop current activity and send this queued message',()=>action(row,'override'),busy!==null || overrideId === row.id),
+            control('Ã—','Remove queued message',()=>action(row,'remove'),busy!==null)) : null,
         )
       }),
-      ...sending.map(row => h('div',{key:row.requestId,className:'dsh-queued-row'},h('span',{className:'dsh-queued-preview'},row.text || 'Attached message'),h('span',{style:{fontSize:11,color:'var(--dsw-alias-label-secondary)'}},'Sending…'))),
+      ...sending.map(row => h('div',{key:row.requestId,className:'dsh-queued-row'},h('span',{className:'dsh-queued-preview'},row.text || 'Attached message'),h('span',{style:{fontSize:11,color:'var(--dsw-alias-label-secondary)'}},'Sendingâ€¦'))),
       notice ? h('div',{role:'status','aria-live':'polite',style:{fontSize:11,padding:'3px 4px',color:'var(--dsw-alias-label-secondary)'}},notice) : null,
     )
   }

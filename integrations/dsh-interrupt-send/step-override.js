@@ -6,8 +6,7 @@ export function overrideStep(ctx, request) {
   const agent = ctx.agents.get(request.sessionId)
   if (!agent) throw new Error('Session is not attached.')
   const goals = ctx.get('goals') || agent.ctx.get('goals')
-  if (!goals) throw new Error('Goal service is not available; no step was interrupted.')
-  const goal = goals.get(agent)
+  const goal = goals?.get(agent)
   if (request.inspect === true) return { accepted: true, inspection: true, goalPhase: goal?.phase || null, goalActivation: goal?.activation || null }
   const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep]
   const message = pending.find(item => request.itemId ? item.id === request.itemId
@@ -20,12 +19,21 @@ export function overrideStep(ctx, request) {
     goals.disarm(agent)
     goals.resume(agent, { id: goal.id, revision: goal.revision })
   }
-  // One synchronous Host operation: preserve the exact content/attachments,
-  // abort the current activity, then wake the driver with this same message.
+  // Maintenance can own the agent while its public status says "idle".
+  // Native cancel is a no-op at true idle, and preserves unrelated queued work.
+  agent.cancel({ kind: 'hook', reason: 'user-step-override' }, { keepInbox: true })
   agent.inbox.remove(message.id)
-  if (agent.status === 'running') agent.cancel({ kind: 'hook', reason: 'user-step-override' }, { keepInbox: true })
-  agent.steer(message)
-  return { accepted: true, messageId: message.id, goalPreserved: goal?.phase === 'active' }
+  agent.followup(message)
+  const position = agent.inbox.nextTurn.findIndex(item => item.id === message.id)
+  if (position > 0 && typeof agent.inbox.prepend === 'function') {
+    // Same Host turn: promote the original item without waking twice.
+    agent.inbox.remove(message.id)
+    agent.inbox.prepend('next-turn', message)
+  }
+  return {
+    accepted: true, messageId: message.id, goalPreserved: goal?.phase === 'active',
+    pending: agent.inbox.nextTurn.some(item => item.id === message.id),
+  }
 }
 
 export function apply(ctx) {
