@@ -2,6 +2,15 @@ export const name = 'dsh-step-override'
 export const inject = []
 export const ROUTE = '/api/dsh-step-override'
 
+export function mayaCoordinationGuidance({ agent, scope, toolSet }, tools) {
+  const provider = agent?.session?.requestHeader?.()?.config?.provider
+  if (provider !== 'maya-local') return ''
+  if (!tools.get('send_message', scope, toolSet) || !tools.get('wait_agent', scope, toolSet)) return ''
+  return agent.session.header?.origin === 'subagent'
+    ? 'Send one self-contained result to your parent with send_message, then end your turn. Queued means the parent will see it at its next model step.'
+    : 'When waiting for subagent results, use wait_agent and let the tool step finish so queued child messages can reach your next model step. Avoid blocking shell waits or repeated polls.'
+}
+
 export function overrideStep(ctx, request) {
   const agent = ctx.agents.get(request.sessionId)
   if (!agent) throw new Error('Session is not attached.')
@@ -37,6 +46,14 @@ export function overrideStep(ctx, request) {
 }
 
 export function apply(ctx) {
+  ctx.inject(['systemPrompt', 'tools'], owner => {
+    owner.systemPrompt.context({
+      name: 'maya-subagent-inbox-guidance',
+      order: owner.systemPrompt.getContextOrder('SUBAGENT_DELEGATION'),
+      interpolate: false,
+      text: input => mayaCoordinationGuidance(input, owner.tools),
+    })
+  })
   ctx.inject(['agents', 'connection'], owner => {
     owner.effect(() => owner.connection.fetch.register({
       path: ROUTE, methods: ['POST'], requestBody: 'buffered',

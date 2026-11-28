@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { overrideStep } from '../step-override.js'
+import { mayaCoordinationGuidance, overrideStep } from '../step-override.js'
 import { promoteQueuedMessage, requestStepOverride } from '../client-src.js'
 
 function fixture() {
@@ -48,6 +48,16 @@ test('Send now also cancels maintenance that reports public status idle', () => 
   overrideStep(s.ctx, { sessionId: 'session-one', itemId: s.message.id })
   assert.equal(s.agent.aborted, true)
   assert.equal(s.agent.inbox.nextTurn[0], s.message)
+})
+test('subagent wait guidance is scoped to Maya with the native inbox tools', () => {
+  const tools = { get: () => true }
+  const agent = { session: { requestHeader: () => ({ config: { provider: 'maya-local' } }), header: {} } }
+  assert.match(mayaCoordinationGuidance({ agent }, tools), /use wait_agent/)
+  agent.session.header.origin = 'subagent'
+  assert.match(mayaCoordinationGuidance({ agent }, tools), /then end your turn/)
+  assert.equal(mayaCoordinationGuidance({ agent }, { get: () => false }), '')
+  agent.session.requestHeader = () => ({ config: { provider: 'hyperqwen-local' } })
+  assert.equal(mayaCoordinationGuidance({ agent }, tools), '')
 })
 test('already consumed queued item cannot stop unrelated work or alter the goal',()=>{
   const s=fixture()
