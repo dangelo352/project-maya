@@ -114,6 +114,60 @@ function SelectField({ label, value, options, setValue, hint }) {
       options.map(([id, name]) => React.createElement('option', { key: id, value: id }, name))))
 }
 
+export function KVModeControl({ fetchImpl }) {
+  const [kv, setKV] = React.useState({ mode: 'unknown', operation: null, error: '', submitting: false })
+  React.useEffect(() => {
+    let alive = true, fetching = false
+    const poll = async () => {
+      if (fetching) return
+      fetching = true
+      try {
+        const result = await fetchImpl('/api/maya-kv-mode', { cache: 'no-store' })
+        if (!result.ok) throw new Error(`Could not read KV mode (${result.status})`)
+        const data = await result.json()
+        if (alive) setKV(current => ({ ...current, ...data, error: '' }))
+      } catch (error) {
+        if (alive) setKV(current => ({ ...current, error: error.message }))
+      } finally { fetching = false }
+    }
+    poll()
+    const timer = setInterval(poll, 2000)
+    return () => { alive = false; clearInterval(timer) }
+  }, [fetchImpl])
+  const active = kv.submitting || ['waiting', 'loading'].includes(kv.operation?.phase)
+  const select = async mode => {
+    if (active || mode === kv.mode) return
+    setKV(current => ({ ...current, submitting: true, error: '' }))
+    try {
+      const result = await fetchImpl('/api/maya-kv-mode', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode }) })
+      const data = await result.json()
+      if (!result.ok) throw new Error(data.error || 'Could not change KV mode')
+      setKV(current => ({ ...current, operation: data.operation, submitting: false }))
+    } catch (error) { setKV(current => ({ ...current, error: error.message, submitting: false })) }
+  }
+  const phase = kv.operation?.phase
+  const status = kv.submitting ? 'Requesting change…' : phase === 'waiting' ? 'Waiting for the current reply to finish…'
+    : phase === 'loading' ? 'Reloading Maya…' : phase === 'failed' ? 'Mode change failed. You can retry.'
+      : kv.mode === 'unknown' ? 'Current mode unavailable' : `${kv.mode === 'adaptive' ? 'Adaptive' : 'Standard'} ${kv.loaded === false ? 'saved · Maya unloaded' : 'active'}`
+  return React.createElement('div', { 'aria-busy': active, style: { marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--border)' } },
+    React.createElement('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, justifyContent: 'space-between' } },
+      React.createElement('strong', null, 'GPU cache'),
+      React.createElement('div', { role: 'group', 'aria-label': 'Maya GPU cache mode', style: { display: 'flex', gap: 6 } },
+        ...[['adaptive', 'Adaptive'], ['standard', 'Standard']].map(([mode, label]) => React.createElement('button', {
+          key: mode, type: 'button', 'aria-pressed': kv.mode === mode, disabled: active,
+          onClick: () => select(mode),
+          style: { padding: '8px 12px', border: '1px solid var(--border)', borderRadius: 8,
+            background: kv.mode === mode ? 'var(--accent, #635bdf)' : 'var(--bg)',
+            color: kv.mode === mode ? 'var(--accent-foreground, #fff)' : 'var(--fg)',
+            font: 'inherit', cursor: active ? 'wait' : 'pointer', opacity: active ? 0.65 : 1 },
+        }, label)))),
+    React.createElement('p', { role: 'status', 'aria-live': 'polite', style: { margin: '10px 0 6px' } }, status),
+    React.createElement('small', { style: { display: 'block', lineHeight: 1.5 } },
+      'Adaptive releases unused cache memory. Standard reserves the full cache. Loaded Maya reloads once when you change modes; unloaded Maya stays unloaded. Your context limit stays the same.'),
+    kv.error || phase === 'failed' ? React.createElement('p', { role: 'alert', style: { color: 'var(--danger, #c33)', overflowWrap: 'anywhere' } }, kv.error || kv.operation.error) : null)
+}
+
 function MayaSettings({ load, describe, update, fetchImpl }) {
   const [state, setState] = React.useState({ status: 'loading', error: '', message: '', server: null, llm: null, compactionView: null, defaultPreset: null, draft: null, compactDraft: null, busy: '' })
   const setDraft = (key, value) => setState((current) => ({ ...current, draft: { ...current.draft, [key]: value }, message: '', error: '' }))
@@ -277,6 +331,7 @@ function MayaSettings({ load, describe, update, fetchImpl }) {
         React.createElement('p', null, `Loaded context: ${Number(server.maxContext ?? d.context).toLocaleString()} tokens`),
         React.createElement('p', null, `Configured input: ${d.configuredInput.join(' + ')}${imagesAvailable && !d.configuredInput.includes('image') ? ' (server image support)' : ''}${server.videos ? ' + video' : ''}`)),
       React.createElement('p', { style: { opacity: 0.72 } }, 'Endpoint: http://127.0.0.1:18022/v1 · the backend gate keeps this route on the local Maya server.'),
+      React.createElement(KVModeControl, { fetchImpl }),
     ),
     React.createElement('section', { style: cardStyle },
       React.createElement('h3', null, 'Context and responses'),

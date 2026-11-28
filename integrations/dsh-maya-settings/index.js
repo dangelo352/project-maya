@@ -1,3 +1,4 @@
+import { createKVModeHandler } from './kv-mode.js'
 const ROUTE_PATH = '/api/maya-live-settings'
 const MAYA_CONTEXT_URL = 'http://127.0.0.1:18022/api/context'
 
@@ -95,6 +96,9 @@ export function apply(ctx) {
       requestBody: 'buffered',
       fetch: createContextHandler(),
     }), 'Maya live context controls (same-origin only)')
+    connectionCtx.effect(() => registry.register({
+      path: '/api/maya-kv-mode', methods: ['GET', 'POST'], requestBody: 'buffered', fetch: createKVModeHandler(),
+    }), 'Maya adaptive KV mode switch (same-origin only)')
   })
 }
 

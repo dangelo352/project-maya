@@ -21,6 +21,13 @@ $installed = $false
 $started = Get-Date
 $deadline = $started.AddSeconds($WaitSeconds)
 try {
+    $health = Api '/health'
+    if ($health.unloaded -eq $true -and !$InstallCandidate) {
+        if ($wanted) { Set-Content -LiteralPath $marker -Value 'adaptive' -Encoding ascii }
+        elseif (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker }
+        Write-Output "Saved $Mode KV for Maya's next load. Maya stays unloaded."
+        exit 0
+    }
     $state = Api '/metrics'
     if (!$InstallCandidate -and $null -ne $state.engine.elastic_kv -and [bool]$state.engine.elastic_kv -eq $wanted) {
         Write-Output "Maya already uses $Mode KV. No reload needed."
@@ -49,6 +56,7 @@ try {
         Copy-Item -LiteralPath $candidate -Destination $exe -Force
         $installed = $true
     }
+    Write-Output 'Reloading Maya with the selected KV mode...'
     $load = Api '/models/load' @{model='inkling-2-mini'} 240
     $state = Api '/metrics'
     if ($null -eq $state.engine.elastic_kv -or [bool]$state.engine.elastic_kv -ne $wanted) {

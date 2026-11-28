@@ -28,3 +28,21 @@ npm install
 npm test
 npm run bundle:client
 ```
+# Adaptive KV switch
+
+DSH Settings > Maya Local > Server now includes a compact **GPU cache** control
+with Adaptive and Standard buttons. The same client bundle is used on desktop
+and the authenticated phone/web view. Active mode comes from Maya's engine
+metrics, not an optimistic button selection.
+
+`GET /api/maya-kv-mode` returns actual mode, load state, context and an operation.
+Same-origin JSON `POST` accepts only `adaptive` or `standard`. It starts the
+fixed local switch script without a shell; the route returns immediately and
+keeps the job on the Host if the phone disconnects. Concurrent duplicate requests
+share the same operation; conflicting requests return 409. The UI polls actual
+waiting/loading/ready/failed phases. Errors remain visible and can be retried.
+
+Loaded Maya reloads at a request boundary when the mode changes. Selecting the
+active mode is a no-op. If Maya is unloaded, only its next-load preference is
+saved: this must not load Maya beside a running Qwen model. Neither model
+precision, output cap nor the full context setting is changed by this control.
