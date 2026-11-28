@@ -220,6 +220,8 @@ function mount(React2, slots, remoteSession, sessions) {
     const locked = React2.useRef(false);
     const admitted = new Set(queue.map((row) => row.source?.rpcId).filter(Boolean));
     const sending = pending.filter((row) => row.placement === "queued" && !admitted.has(row.requestId));
+    const userCount = queue.filter((row) => row.source?.kind === "user").length + sending.length;
+    const updateCount = queue.length + sending.length - userCount;
     if (!queue.length && !sending.length) return null;
     const action = async (row, kind, content) => {
       if (locked.current) return;
@@ -265,15 +267,41 @@ function mount(React2, slots, remoteSession, sessions) {
       {
         "data-dsh-queued-actions": "",
         "aria-label": "Queued messages",
-        style: { width: "100%", maxWidth: "var(--dsh-composer-card-max-width)", boxSizing: "border-box", margin: "0 auto 6px", padding: "6px 8px", borderRadius: "var(--dsw-radius-md, 12px)", background: "var(--dsw-specific-input-major)", border: "1px solid var(--dsw-alias-border-l2)", fontFamily: "var(--dsw-font-family)", color: "var(--dsw-alias-label-primary)" }
+        style: { width: "calc(100% - 24px)", maxWidth: "var(--dsh-composer-card-max-width)", containerType: "inline-size", boxSizing: "border-box", margin: "0 auto 8px", padding: "6px 10px", borderRadius: "var(--dsw-radius-md, 12px)", background: "var(--dsw-specific-input-major)", border: "1px solid var(--dsw-alias-border-l2)", fontFamily: "var(--dsw-font-family)", color: "var(--dsw-alias-label-primary)" }
       },
       h("style", null, "[data-queue-dock]{display:none!important}[data-dsh-queued-actions] button:enabled:hover{background:var(--dsw-alias-interactive-bg-hover)}[data-dsh-queued-actions] button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary)}[data-dsh-queued-actions] .dsh-queued-row{display:flex;align-items:center;gap:6px;min-height:32px;flex-wrap:wrap}[data-dsh-queued-actions] .dsh-queued-preview{flex:1 1 120px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;padding:0 4px}"),
-      h("div", { style: { fontSize: 11, color: "var(--dsw-alias-label-secondary)", padding: "0 4px 3px" } }, `${queue.length + sending.length} queued`),
+      h("style", null, `
+        [data-dsh-queued-actions] summary:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
+        @container (max-width:420px){[data-dsh-queued-actions] .dsh-queued-preview{flex-basis:100%;padding:2px 4px}}
+        @media (pointer:coarse){[data-dsh-queued-actions] :is(summary,button){min-height:40px!important}}
+      `),
+      userCount ? h(
+        "div",
+        { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)", padding: "0 4px 3px" } },
+        `${userCount} ${userCount === 1 ? "message" : "messages"} queued`
+      ) : null,
+      updateCount ? h(
+        "div",
+        { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)", padding: "0 4px 3px" } },
+        `${updateCount} agent ${updateCount === 1 ? "update" : "updates"} for the next step`
+      ) : null,
       ...queue.map((row) => {
         const content = row.content || [];
         const text = content.filter((block) => block.type === "text").map((block) => block.text).join("");
         const attachments = content.filter((block) => block.type !== "text").length;
         const mutable = row.source?.kind === "user";
+        if (!mutable) return h(
+          "details",
+          { key: row.id, style: { fontSize: 13, padding: "0 4px" } },
+          h("summary", { style: { minHeight: 30, lineHeight: "30px", cursor: "pointer" } }, "View queued update"),
+          h("p", { tabIndex: 0, style: {
+            whiteSpace: "pre-wrap",
+            overflowWrap: "anywhere",
+            maxHeight: "7lh",
+            overflow: "auto",
+            margin: "0 0 8px 12px"
+          } }, text || "Attached update")
+        );
         return h(
           "div",
           { key: row.id, className: "dsh-queued-row" },
@@ -283,14 +311,14 @@ function mount(React2, slots, remoteSession, sessions) {
             null,
             control("Save", "Save queued message", () => action(row, "edit", editing.text), busy !== null || !editing.text.trim()),
             control("Cancel", "Cancel editing", () => setEditing(null), busy !== null)
-          ) : mutable ? h(
+          ) : h(
             React2.Fragment,
             null,
             control("Edit", "Edit queued message", () => setEditing({ id: row.id, text }), busy !== null || attachments > 0),
             control("Steer", "Steer this queued message", () => action(row, "steer"), busy !== null || !running),
             control(overrideId === row.id ? "Waiting\u2026" : "Send now", "Stop current activity and send this queued message", () => action(row, "override"), busy !== null || overrideId === row.id),
-            control("\xD7", "Remove queued message", () => action(row, "remove"), busy !== null)
-          ) : null
+            control("Remove", "Remove queued message", () => action(row, "remove"), busy !== null)
+          )
         );
       }),
       ...sending.map((row) => h("div", { key: row.requestId, className: "dsh-queued-row" }, h("span", { className: "dsh-queued-preview" }, row.text || "Attached message"), h("span", { style: { fontSize: 11, color: "var(--dsw-alias-label-secondary)" } }, "Sending\u2026"))),
