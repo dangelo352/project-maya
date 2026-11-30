@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createLocalModelHandler, LOCAL_MODEL_ROUTE } from './local-model-control.js?interrupt-unload=20261128'
+import { AI4_URL, createJakeAI4 } from './jake-ai4.js'
 import { createMayaPrefetch } from './maya-prefetch.js'
 import { installModelFamily } from './model-family.js?release=20261128'
 
@@ -19,6 +20,8 @@ export const BACKENDS = Object.freeze({
   'hyperqwen-local-compact': 'qwen',
   'hyperinkling-local': 'hyperinkling',
   'hyperinkling-local-compact': 'hyperinkling',
+  'jake-ai4-local': 'jake-ai4',
+  'jake-ai4-local-compact': 'jake-ai4',
   // The Qwen QoL adapter registers this provider by default. Keep it behind
   // the same single-GPU handoff as the profile's named HyperQwen routes.
   qwen38: 'qwen',
@@ -28,6 +31,7 @@ export const BACKEND_URLS = Object.freeze({
   maya: 'http://127.0.0.1:18022',
   qwen: 'http://127.0.0.1:18021',
   hyperinkling: 'http://127.0.0.1:18023',
+  'jake-ai4': AI4_URL,
 })
 export const SWITCH_STATUS_ROUTE = '/api/dsh-model-switch-status'
 
@@ -124,11 +128,13 @@ export function createBackendClients({
   mayaHost = '127.0.0.1',
   mayaPort = 18022,
   mayaPrefetch = true,
+  jakeAI4,
   pollIntervalMs = 2_000,
   qwenMetricsUrl = 'http://127.0.0.1:18020/metrics',
   qwenQueueUrl = 'http://127.0.0.1:18026/priority/queue',
 } = {}) {
   const prefetch = createMayaPrefetch({ python: mayaPython, cwd: mayaCwd, config: mayaConfig, enabled: mayaPrefetch })
+  const ai4 = createJakeAI4({ config: jakeAI4, fetchImpl, python: mayaPython, pollIntervalMs, startTimeoutMs })
   async function hyperinklingState(requestTimeoutMs = timeoutMs) {
     try {
       const status = await requestJson(fetchImpl, `${urls.hyperinkling}/is_sleeping`, {}, requestTimeoutMs)
@@ -205,7 +211,10 @@ export function createBackendClients({
 
   return {
     stopMayaPrefetch: prefetch.stop,
+    stopAI4Prefetch: ai4.stopPrefetch,
+    disposeAI4: ai4.dispose,
     async activity(backend, requestTimeoutMs = 1500) {
+      if (backend === 'jake-ai4') return ai4.activity(requestTimeoutMs)
       if (backend === 'maya') {
         const value = await requestJson(fetchImpl, `${urls.maya}/status`, {}, requestTimeoutMs)
         if (typeof value.busy !== 'boolean' || !Number.isFinite(value.queued)) throw new Error('Maya activity status is unavailable.')
@@ -226,6 +235,7 @@ export function createBackendClients({
       return activity
     },
     async status(backend, requestTimeoutMs = timeoutMs) {
+      if (backend === 'jake-ai4') return ai4.status(requestTimeoutMs)
       if (backend === 'hyperinkling') return hyperinklingState(requestTimeoutMs)
       if (backend === 'maya') {
         const [health, metrics] = await Promise.all([
@@ -249,6 +259,7 @@ export function createBackendClients({
         if (isConnectionError(error)) return false
         throw error
       }
+      if (backend === 'jake-ai4') return status.state !== 'unloaded'
       if (backend === 'maya') return isMayaLoaded(status)
       if (backend === 'hyperinkling') return status.sleeping === false
       return isQwenLoaded(status)
@@ -268,6 +279,7 @@ export function createBackendClients({
       return /^maya:engine_alive\s+0(?:\.0+)?[ \t]*\r?$/m.test(await response.text())
     },
     async ensure(backend, model) {
+      if (backend === 'jake-ai4') return ai4.ensure()
       if (backend === 'maya') {
         prefetch.stop()
         try {
@@ -318,6 +330,7 @@ export function createBackendClients({
       }
     },
     async unload(backend, mode = 'normal') {
+      if (backend === 'jake-ai4') return ai4.stop(mode)
       if (backend === 'hyperinkling') {
         if (mode === 'full') {
           await stopService({ distro, unit: serviceUnit })
@@ -695,6 +708,7 @@ export class BackendGate {
     this.transitioning = true
     ++this.selectionRevision
     if (mode === 'full' && (backend === 'all' || backend === 'maya')) this.clients.stopMayaPrefetch?.()
+    if (mode === 'full' && (backend === 'all' || backend === 'jake-ai4')) this.clients.stopAI4Prefetch?.()
     this.manualUnload = { phase: 'unloading', startedAt: Date.now(), backend, sessionId, mode }
     const unloaded = []
     try {
@@ -758,6 +772,7 @@ export class BackendGate {
 
 export function summarizeBackendStatus(name, status) {
   if (!status) return { state: 'starting' }
+  if (name === 'jake-ai4') return status
   if (name === 'maya') {
     const live = status.activity ?? status.live
     let activity
@@ -856,6 +871,7 @@ function guardedStream(gate, options, next) {
 export function apply(ctx, config = {}) {
   const clients = createBackendClients(config)
   ctx.effect(() => clients.stopMayaPrefetch, 'Maya checkpoint cache warmer')
+  ctx.effect(() => clients.disposeAI4, 'Jake AI4 lifecycle')
   const recordUnload = (cause, backend, destination) => {
     try { ctx.logger('maya-backend-gate').info('Unload requested: %s %s → %s', cause, backend, destination) }
     catch { /* A diagnostic must not block a model switch. */ }

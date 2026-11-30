@@ -6,7 +6,7 @@ const timeoutMs = 120_000
 
 // An OS file-cache warmer. Windows may reclaim these pages under memory
 // pressure, so the next model load always retains its normal disk fallback.
-export function createMayaPrefetch({ python, cwd, config, enabled }) {
+export function createMayaPrefetch({ python, cwd, config, enabled, singleGGUF = false }) {
   let worker
   let state
   function stop() {
@@ -23,7 +23,7 @@ export function createMayaPrefetch({ python, cwd, config, enabled }) {
       if (!enabled || process.platform !== 'win32') return
       let child
       try {
-        child = spawn(python, [script, config], { cwd, stdio: 'ignore', windowsHide: true })
+        child = spawn(python, [script, config, ...(singleGGUF ? ['--gguf'] : [])], { cwd, stdio: 'ignore', windowsHide: true })
       } catch {
         return
       }

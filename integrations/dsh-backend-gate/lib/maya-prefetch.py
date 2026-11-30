@@ -93,8 +93,10 @@ def prefetch_file(source, length, reserve):
         close(mapping)
 
 
-def warm(config_path):
-    files = checkpoints(config_path)
+def warm(config_path, single_gguf=False):
+    if single_gguf and config_path.suffix.lower() != '.gguf':
+        return 2
+    files = {config_path: config_path.stat().st_size} if single_gguf else checkpoints(config_path)
     reserve = 8 * 1024 ** 3
     total = sum(files.values())
     if not total or available_ram() < total + reserve:
@@ -110,6 +112,6 @@ if __name__ == "__main__":
     if sys.platform != "win32":
         sys.exit(2)
     try:
-        sys.exit(warm(Path(sys.argv[1])))
+        sys.exit(warm(Path(sys.argv[1]), sys.argv[2:] == ['--gguf']))
     except (OSError, ValueError, TypeError, IndexError):
         sys.exit(2)
