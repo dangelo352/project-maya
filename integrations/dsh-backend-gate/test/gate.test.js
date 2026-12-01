@@ -86,6 +86,20 @@ test('gate tracks the exact active session IDs that block a switch', async () =>
   assert.equal((await gate.statusSnapshot()).phase, 'ready')
 })
 
+test('the compaction request keeps its prefill telemetry when another chat owns the switch card', async () => {
+  const activity = { state: 'reading', prompt_read: 32, prompt_total: 128, prefill_tok_s_mean: 64 }
+  const gate = new BackendGate({ clients: clients({ status: async () => ({ status: 'ok', activity }) }) })
+  gate.currentBackend = 'maya'
+  const release = await gate.acquire('maya-local-compact', 'compacting-chat')
+  gate.switchStatus = { sessionId: 'other-chat', backend: 'qwen', phase: 'waiting' }
+  const status = await gate.statusSnapshot('compacting-chat')
+  assert.equal(status.scopedActivity, true)
+  assert.equal(status.backendStatus.activity.prompt_read, 32)
+  assert.equal(await gate.statusSnapshot('unrelated-chat'), null)
+  release()
+  assert.equal(await gate.statusSnapshot('compacting-chat'), null)
+})
+
 test('request leases preserve transition correctness without a model-selection revision', async () => {
   const gate = new BackendGate({ clients: clients() })
   gate.currentBackend = 'maya'

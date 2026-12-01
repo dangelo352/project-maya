@@ -7,6 +7,7 @@ import { createLocalModelHandler, LOCAL_MODEL_ROUTE } from './local-model-contro
 import { AI4_URL, createJakeAI4 } from './jake-ai4.js'
 import { createMayaPrefetch } from './maya-prefetch.js'
 import { installModelFamily } from './model-family.js?release=20261128'
+import { createSlotPrefillObserver, readVllmPrefill } from './prefill-progress.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -209,8 +210,16 @@ export function createBackendClients({
     throw new Error(`Qwen did not finish loading within ${startTimeoutMs} ms${lastError ? `: ${lastError.message}` : ''}`)
   }
 
+  const observeAI4Prefill = createSlotPrefillObserver()
   return {
     stopMayaPrefetch: prefetch.stop,
+    async prefill(backend, startedAt) {
+      if (backend === 'jake-ai4') {
+        const slots = await requestJson(fetchImpl, `${urls[backend]}/slots`, {}, 700)
+        return observeAI4Prefill(slots)
+      }
+      return readVllmPrefill(backend, startedAt)
+    },
     stopAI4Prefetch: ai4.stopPrefetch,
     disposeAI4: ai4.dispose,
     async activity(backend, requestTimeoutMs = 1500) {
@@ -540,20 +549,41 @@ export class BackendGate {
 
   async statusSnapshot(sessionId) {
     const current = this.switchStatus
+    const stream = this.requestStreams.get(sessionId)
+    if (stream?.backend === null) return {
+      sessionId, backend: stream.provider, phase: 'serving',
+      requestStage: stream.generating ? 'generating' : 'awaiting-output',
+      scopedActivity: false, scopedStream: true, observed: true, startedAt: stream.startedAt,
+    }
     const scopedActivity = backend => Boolean(sessionId && this.currentBackend === backend
       && this.activeRequests === 1 && this.activeSessions.get(String(sessionId)) === 1)
-    if (current && sessionId && current.sessionId !== sessionId) return null
-    if (!current || (current.finishedAt && Date.now() - current.finishedAt > 12000)) {
-      for (const backend of Object.keys(BACKEND_URLS)) {
+    const scopedStatus = async (backend, status) => {
+      const stage = await this.requestStage(sessionId, backend)
+      if (scopedActivity(backend) && stream?.backend === backend && (stage === 'processing-prompt'
+        || (backend === 'jake-ai4' && stage === 'awaiting-output'))) {
+        try {
+          const prefill = await this.clients.prefill?.(backend, stream.startedAt)
+          if (prefill && scopedActivity(backend) && this.requestStreams.get(sessionId) === stream && !stream.generating)
+            status = { ...status, activity: prefill }
+        } catch { /* Keep phase-only status when progress is unavailable. */ }
+      }
+      return { scopedActivity: scopedActivity(backend),
+        requestStage: stream?.backend === backend && stream.generating ? 'generating' : stage, backendStatus: status }
+    }
+    const otherSession = current && sessionId && current.sessionId !== sessionId
+    const ownsActivity = scopedActivity(this.currentBackend)
+    if (otherSession && !ownsActivity) return null
+    if (otherSession || !current || (ownsActivity && this.currentBackend !== current.backend)
+      || (current.finishedAt && Date.now() - current.finishedAt > 12000)) {
+      for (const backend of ownsActivity ? [this.currentBackend] : Object.keys(BACKEND_URLS)) {
         try {
           const raw = await this.clients.status(backend, 900)
           const status = summarizeBackendStatus(backend, raw)
           if (['ready', 'loading'].includes(status.state)) return {
             sessionId: String(sessionId ?? ''), backend,
             model: status.model || backend, phase: status.state === 'loading' ? 'loading' : 'serving',
-            startedAt: Date.now(), updatedAt: Date.now(), backendStatus: status, observed: true,
-            scopedActivity: scopedActivity(backend),
-            requestStage: await this.requestStage(sessionId, backend),
+            startedAt: stream?.startedAt ?? Date.now(), updatedAt: Date.now(), observed: true,
+            ...await scopedStatus(backend, status),
           }
         } catch { /* An unavailable backend cannot report a lifecycle state. */ }
       }
@@ -567,11 +597,9 @@ export class BackendGate {
     try { backend = await this.clients.status(current.backend, 1800) } catch { /* the phase remains visible while the backend is starting */ }
     return {
       ...current,
-      scopedActivity: scopedActivity(current.backend),
-      requestStage: await this.requestStage(sessionId, current.backend),
       blockingSessionIds: current.phase === 'waiting-for-active-request'
         ? [...this.activeSessions.keys()] : [],
-      backendStatus: summarizeBackendStatus(current.backend, backend),
+      ...await scopedStatus(current.backend, summarizeBackendStatus(current.backend, backend)),
     }
   }
 
@@ -849,10 +877,9 @@ function guardedStream(gate, options, next) {
   return (async function* () {
     const { provider, sessionId, model, signal } = options
     const backend = gate.backendFor(provider)
-    if (!backend) { yield* next(); return }
     signal?.throwIfAborted()
-    const release = await gate.acquire(provider, sessionId, model)
-    const stream = { backend, generating: false }
+    const release = backend ? await gate.acquire(provider, sessionId, model) : null
+    const stream = { backend: backend || null, provider, generating: false, startedAt: Date.now() }
     if (sessionId) gate.requestStreams.set(sessionId, stream)
     try {
       signal?.throwIfAborted()
@@ -863,7 +890,7 @@ function guardedStream(gate, options, next) {
       }
     } finally {
       if (gate.requestStreams.get(sessionId) === stream) gate.requestStreams.delete(sessionId)
-      release()
+      release?.()
     }
   })()
 }

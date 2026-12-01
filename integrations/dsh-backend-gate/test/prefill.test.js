@@ -95,7 +95,7 @@ test('invalid counts never produce a percentage or ETA; idle/generating/stale sa
 })
 
 // Hook host renders the actual component without a browser, bundle, or server.
-function host(fetchImpl, running = true) {
+function host(fetchImpl, running = true, sessions) {
   let component, cursor = 0
   const values = [], effects = [], cleanups = []
   const React = {
@@ -113,7 +113,7 @@ function host(fetchImpl, running = true) {
       }
     },
   }
-  mount(React, { inject: (_, register) => register(), register: (_, value) => { component = value } }, {}, fetchImpl)
+  mount(React, { inject: (_, register) => register(), register: (_, value) => { component = value } }, {}, fetchImpl, sessions)
   return {
     render(nextRunning = running) {
       running = nextRunning
@@ -126,6 +126,27 @@ function host(fetchImpl, running = true) {
   }
 }
 const settle = () => new Promise(resolve => setImmediate(resolve))
+
+test('the compaction card renders a measured bar and shows percentage and prefill speed', async () => {
+  const source = {
+    getSnapshot: () => ({ entries: [{
+      type: 'compaction/start', time: Date.now(), data: { compactionId: 'compact' },
+    }] }),
+    subscribe: () => () => {},
+  }
+  const ui = host(async url => response(url.includes('?')
+    ? snapshot(live(), { scopedActivity: true }) : null), false, { binding: () => ({ eventSource: source }) })
+  try {
+    ui.render(); await settle()
+    const tree = ui.render()
+    const bar = tree.children.find(child => child?.props?.role === 'progressbar')
+    assert.equal(tree.props['data-maya-model-switch'], 'compacting')
+    assert.equal(bar.props['aria-label'], 'Compaction prefill')
+    assert.equal(bar.props['aria-valuenow'], 6144)
+    assert.match(bar.props['aria-valuetext'], /61\.4% · 1,024 tok\/s prefill/)
+    assert.equal(bar.children[0].props.style.width, '61.44%')
+  } finally { ui.cleanup() }
+})
 
 for (const globalFallback of [false, true]) test(`rendered prefill overrides TPS with a real progressbar (global fallback: ${globalFallback})`, async () => {
   const calls = []

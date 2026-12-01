@@ -62,12 +62,13 @@ export function prefillView(snapshot) {
   const valid = Number.isFinite(processed) && Number.isFinite(total)
     && processed >= 0 && total > 0 && processed <= total
   const rate = activity.prefill_tok_s_mean
-  const eta = valid && Number.isFinite(rate) && rate > 0 ? (total - processed) / rate : null
+  const tokensPerSecond = Number.isFinite(rate) && rate > 0 ? rate : null
+  const eta = valid && tokensPerSecond !== null ? (total - processed) / tokensPerSecond : null
   const etaSeconds = Number.isFinite(eta) ? Math.ceil(eta) : null
   const compactCount = value => value >= 1000 ? `${Math.round(value / 1000)}K` : String(value)
   return {
     processed: valid ? processed : null, total: valid ? total : null,
-    percent: valid ? processed / total * 100 : null, etaSeconds,
+    percent: valid ? processed / total * 100 : null, etaSeconds, tokensPerSecond,
     label: `Prefill ${valid ? `${compactCount(processed)} / ${compactCount(total)}` : '- progress unavailable'}${etaSeconds === null ? '' : ` - ETA ${elapsedLabel(etaSeconds * 1000)}`}`,
     title: `${valid ? `Prefill ${processed} / ${total} tokens. ` : ''}Engine activity is shared across sessions.`,
   }
@@ -75,11 +76,19 @@ export function prefillView(snapshot) {
 
 export function compactionProgress(phase, snapshot, rate) {
   if (phase === 'saving-summary') return { label: 'Saving conversation summary' }
+  if (snapshot?.scopedStream && !snapshot.statusUnavailable) {
+    return { label: snapshot.requestStage === 'generating'
+      ? 'Compacting · writing summary' : 'Compacting · waiting for model' }
+  }
   if (snapshot?.scopedActivity !== true || snapshot.statusUnavailable) {
     return { label: 'Compacting · waiting for summary progress' }
   }
   const prefill = prefillView(snapshot)
-  if (prefill) return { prefill, label: prefill.label.replace(/^Prefill/, 'Compacting · reading') }
+  if (prefill) {
+    const percent = prefill.percent === null ? '' : ` · ${prefill.percent.toFixed(1)}%`
+    const speed = prefill.tokensPerSecond === null ? '' : ` · ${Math.round(prefill.tokensPerSecond).toLocaleString('en-US')} tok/s prefill`
+    return { prefill, label: `Compacting${percent}${speed}` + prefill.label.replace(/^Prefill/, ' · reading') }
+  }
   if (snapshot.requestStage === 'processing-prompt') return { label: 'Compacting · reading conversation' }
   const activity = snapshot.backendStatus?.activity
   const generating = activity?.state === 'generating' || snapshot.requestStage === 'generating'
@@ -269,13 +278,13 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
       },
     },
       h('style', null, '[data-chat-running]{display:none!important}@keyframes maya-switch-travel{0%{transform:translateX(-110%)}100%{transform:translateX(285%)}}@media(prefers-reduced-motion:reduce){[data-maya-model-switch] i{animation:none!important}}'),
-      prefill ? prefill.percent !== null ? h('span', {
-        role: 'progressbar', 'aria-label': 'Prefill - shared engine',
+      prefill?.percent != null ? h('span', {
+        role: 'progressbar', 'aria-label': compacting ? 'Compaction prefill' : 'Prefill - shared engine',
         'aria-valuemin': 0, 'aria-valuemax': prefill.total, 'aria-valuenow': prefill.processed,
-        'aria-valuetext': `${prefill.processed} / ${prefill.total} tokens`,
+        'aria-valuetext': compacting ? phaseLabel : `${prefill.processed} / ${prefill.total} tokens`,
         style: { width: 42, height: 3, borderRadius: 4, overflow: 'hidden', flex: '0 0 auto', background: 'var(--dsw-alias-border-l2)' },
-      }, h('i', { style: { display: 'block', width: `${prefill.percent}%`, height: '100%', background: 'var(--dsw-alias-state-business-primary)' } })) : null
-        : !done && !failed ? h('span', {
+      }, h('i', { style: { display: 'block', width: `${prefill.percent}%`, height: '100%', background: 'var(--dsw-alias-state-business-primary)' } }))
+        : (!prefill || compacting) && !done && !failed ? h('span', {
           role: 'progressbar', 'aria-label': phaseLabel,
           style: { width: 42, height: 3, borderRadius: 4, overflow: 'hidden', flex: '0 0 auto', background: 'var(--dsw-alias-border-l2)' },
         }, h('i', { style: { display: 'block', width: '38%', height: '100%', background: 'var(--dsw-alias-state-business-primary)', animation: 'maya-switch-travel 1.45s ease-in-out infinite' } })) : null,
