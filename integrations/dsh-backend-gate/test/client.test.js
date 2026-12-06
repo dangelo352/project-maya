@@ -1,6 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { canStopForSwitch, gpuModelView, statusUrl, observedSnapshot, prefillView, showSessionStatus } from '../client-src.js'
+
+test('registers the package root so DSH includes the browser module', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const manifest = new URL('../' + pkg.dsh.bundle.patch, import.meta.url)
+  const registrations = [...readFileSync(manifest, 'utf8').matchAll(/^\s+name:\s+['"]?([^'"\s]+)['"]?\s*$/gm)]
+  assert.deepEqual(registrations.map(match => match[1]), [pkg.name])
+  assert.ok(pkg.dsh.client.inject.length > 0)
+  for (const entry of ['.', './client']) {
+    assert.ok(readFileSync(new URL('../' + pkg.exports[entry], import.meta.url)).length > 0)
+  }
+})
 
 test('GPU status shows resident weights even when DSH has selected a different backend', () => {
   const fused = { backend: 'strata-qwen4-fused', state: 'ready', model: 'qwen4-35b-a3b-openuncensored-iq4-xs' }

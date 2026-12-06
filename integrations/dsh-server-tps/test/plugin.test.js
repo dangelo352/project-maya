@@ -1,7 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { EngineTokenRate, METRIC_SOURCES, configuredSources, parseGeneratedTokens, parseMayaRate, createSnapshotHandler, apply } from '../index.js'
 import { formatPill, pollIntervalMs } from '../client-src.js'
+
+test('registers the package root so DSH includes the browser module', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const manifest = new URL('../' + pkg.dsh.bundle.patch, import.meta.url)
+  const registrations = [...readFileSync(manifest, 'utf8').matchAll(/^\s+name:\s+['"]?([^'"\s]+)['"]?\s*$/gm)]
+  assert.deepEqual(registrations.map(match => match[1]), [pkg.name])
+  assert.ok(pkg.dsh.client.inject.length > 0)
+  for (const entry of ['.', './client']) {
+    assert.ok(readFileSync(new URL('../' + pkg.exports[entry], import.meta.url)).length > 0)
+  }
+})
 
 test('parses exact generated-token counters for vLLM and Maya', () => {
   assert.equal(parseGeneratedTokens('# help\nvllm:generation_tokens_total{engine="0"} 100.0\nvllm:generation_tokens_total{engine="1"} 2', 'vllm'), 102)
