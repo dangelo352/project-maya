@@ -5,7 +5,7 @@
   "type": "module",
   "main": "lib/index.js",
   "exports": {
-    ".": "./lib/index.js",
+    ".": "./lib/strata-progress-v15.js",
     "./client": "./lib/client.js",
     "./package.json": "./package.json",
     "./recovery": "./lib/recovery.js",
@@ -19,7 +19,11 @@
     "./memory-controls-v8": "./lib/memory-controls-v8.js",
     "./memory-controls-v9": "./lib/memory-controls-v9.js",
     "./memory-controls-v10": "./lib/memory-controls-v10.js",
-    "./memory-controls-v11": "./lib/memory-controls-v11.js"
+    "./memory-controls-v11": "./lib/memory-controls-v11.js",
+    "./memory-controls-v12": "./lib/memory-controls-v12.js",
+    "./compaction-progress-v13": "./lib/compaction-progress-v13.js",
+    "./dealign-direct-v14": "./lib/dealign-direct-v14.js",
+    "./strata-progress-v15": "./lib/strata-progress-v15.js"
   },
   "scripts": {
     "bundle:client": "node ./scripts/bundle-client.mjs",

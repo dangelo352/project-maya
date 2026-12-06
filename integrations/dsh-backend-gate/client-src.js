@@ -1,5 +1,39 @@
+import { requestLocalModels, pollIntervalMs as localModelPollMs } from './unload-client.js'
+
 const POLL_MS = 1100
 const ROUTE = '/api/dsh-model-switch-status'
+
+const backendLabels = {
+  qwen: 'HyperQwen', maya: 'Maya', hyperinkling: 'HyperInkling',
+  'strata-qwen4': 'Strata', 'strata-qwen4-fused': 'Strata Fused', 'strata-qwen4-lysios': 'Strata Lysios',
+  'strata-qwen4-dealign': 'Strata Dealign',
+  'jake-ai4': 'Jake AI4',
+}
+const modelLabels = {
+  'qwen4-35b-a3b-openuncensored-q4-k-m': 'Qwen 4 35B OpenUncensored Q4_K_M',
+  'qwen4-35b-a3b-openuncensored-iq4-xs': 'Qwen 4 35B OpenUncensored IQ4_XS',
+  'qwen4-dealign-q4-k-m': 'Dealign Q4_K_M',
+}
+
+export function gpuModelView(snapshot) {
+  if (snapshot === undefined) return { state: 'checking', label: 'Checking GPU model…' }
+  if (!snapshot?.backends?.length) return { state: 'unavailable', label: 'GPU model status unavailable' }
+  const ready = snapshot.backends.filter(item => item.state === 'ready')
+  const loading = snapshot.backends.filter(item => ['loading', 'reloading', 'updating'].includes(item.state))
+  const name = ({ backend, model }) => modelLabels[model] || model || backendLabels[backend] || backend
+  if (ready.length) {
+    const names = ready.map(name).join(' · ')
+    const switching = loading.length ? ` · Loading ${loading.map(name).join(' · ')}` : ''
+    return { state: 'ready', label: `On GPU · ${names}${switching}`,
+      title: ready.map(item => [name(item), backendLabels[item.backend]].filter(Boolean).join(' · ')).join('\n') }
+  }
+  if (loading.length) return { state: 'loading', label: `Loading on GPU · ${loading.map(name).join(' · ')}` }
+  if (snapshot.transitioning) return { state: 'checking', label: 'Switching GPU model…' }
+  if (snapshot.backends.some(item => ['unknown', 'error'].includes(item.state))) {
+    return { state: 'unavailable', label: 'GPU model status unavailable' }
+  }
+  return { state: 'idle', label: 'No DSH model on GPU' }
+}
 
 const phaseLabels = {
   waiting: 'Preparing model switch',
@@ -41,13 +75,8 @@ export function observedSnapshot(data, sessionId, measured, now = Date.now()) {
   }
 }
 
-export function requestProgressLabel(snapshot, rate) {
-  if (snapshot?.statusUnavailable) return null
-  const activity = snapshot?.scopedActivity ? snapshot.backendStatus?.activity : null
-  if (snapshot?.requestStage === 'generating' || activity?.state === 'generating') {
-    return snapshot.scopedActivity && rate?.state === 'live' && Number.isFinite(rate.tps) && rate.tps > 0
-      ? `Generating · ${rate.tps.toFixed(1)} TPS` : 'Generating'
-  }
+export function requestProgressLabel(snapshot) {
+  if (!snapshot?.scopedStream || snapshot.statusUnavailable) return null
   if (snapshot?.requestStage === 'queued') return 'Queued at model server'
   if (snapshot?.requestStage === 'processing-prompt') return 'Processing prompt · waiting for first token'
   if (snapshot?.requestStage === 'awaiting-output') return 'Waiting for first output'
@@ -56,7 +85,7 @@ export function requestProgressLabel(snapshot, rate) {
 
 export function prefillView(snapshot) {
   const activity = snapshot?.backendStatus?.activity
-  if (snapshot?.statusUnavailable || activity?.state !== 'reading') return null
+  if (snapshot?.statusUnavailable || snapshot?.requestStage === 'generating' || activity?.state !== 'reading') return null
   const processed = activity.prompt_read
   const total = activity.prompt_total
   const valid = Number.isFinite(processed) && Number.isFinite(total)
@@ -74,16 +103,54 @@ export function prefillView(snapshot) {
   }
 }
 
-export function compactionProgress(phase, snapshot, rate) {
-  if (phase === 'saving-summary') return { label: 'Saving conversation summary' }
-  if (snapshot?.scopedStream && !snapshot.statusUnavailable) {
+function prefillStatusLabel(prefill, scoped) {
+  const label = scoped ? prefill.label : `Shared ${prefill.label}`
+  if (prefill.tokensPerSecond === null) return label
+  return `${label} · ${Math.round(prefill.tokensPerSecond).toLocaleString('en-US')} tok/s`
+}
+
+function isTokenCount(value) {
+  return Number.isSafeInteger(value) && value >= 0
+}
+
+function summaryTokenLabel(summary) {
+  return isTokenCount(summary?.tokens) ? ` · ${summary.estimated ? '≈' : ''}${summary.tokens.toLocaleString('en-US')} tokens` : ''
+}
+
+function savedSummaryTokens(data) {
+  if (isTokenCount(data.usage?.outputTokens)) return { summaryTokens: data.usage.outputTokens }
+  if (!Array.isArray(data.summary)) return {}
+  const characters = data.summary.reduce((total, block) =>
+    total + (block?.type === 'text' && typeof block.text === 'string' ? block.text.length : 0), 0)
+  return characters ? { summaryTokens: Math.ceil(characters / 4), summaryTokensEstimated: true } : {}
+}
+
+export function compactionProgress(phase, snapshot, rate, compaction) {
+  if (phase === 'compacted') {
+    const compacted = isTokenCount(compaction?.shadowedTokens)
+      ? ` · ≈${compaction.shadowedTokens.toLocaleString('en-US')} tokens compacted` : ''
+    const summary = isTokenCount(compaction?.summaryTokens)
+      ? ` · ${compaction.summaryTokensEstimated ? '≈' : ''}${compaction.summaryTokens.toLocaleString('en-US')} summary tokens` : ''
+    return { label: `Compaction finished${compacted}${summary}` }
+  }
+  if (phase === 'saving-summary') {
+    return { label: `Saving conversation summary${summaryTokenLabel({
+      tokens: compaction?.summaryTokens, estimated: compaction?.summaryTokensEstimated,
+    })}` }
+  }
+  if (snapshot?.scopedStream && snapshot.statusUnavailable && isTokenCount(snapshot.summaryOutput?.tokens)
+    && Number.isFinite(compaction?.startedAt) && snapshot.startedAt >= compaction.startedAt)
+    return { label: `Compacting · last reported${summaryTokenLabel(snapshot.summaryOutput)}` }
+  if (snapshot?.scopedStream && !snapshot.statusUnavailable && snapshot.scopedActivity !== true) {
+    const tps = snapshot.summaryOutput?.estimatedTps
+    const speed = Number.isFinite(tps) && tps > 0 ? ` · ≈${Math.round(tps)} TPS` : ''
     return { label: snapshot.requestStage === 'generating'
-      ? 'Compacting · writing summary' : 'Compacting · waiting for model' }
+      ? `Compacting · writing summary${summaryTokenLabel(snapshot.summaryOutput)}${speed}` : 'Compacting · waiting for model' }
   }
   if (snapshot?.scopedActivity !== true || snapshot.statusUnavailable) {
     return { label: 'Compacting · waiting for summary progress' }
   }
-  const prefill = prefillView(snapshot)
+  const prefill = snapshot.requestStage === 'generating' ? null : prefillView(snapshot)
   if (prefill) {
     const percent = prefill.percent === null ? '' : ` · ${prefill.percent.toFixed(1)}%`
     const speed = prefill.tokensPerSecond === null ? '' : ` · ${Math.round(prefill.tokensPerSecond).toLocaleString('en-US')} tok/s prefill`
@@ -92,9 +159,11 @@ export function compactionProgress(phase, snapshot, rate) {
   if (snapshot.requestStage === 'processing-prompt') return { label: 'Compacting · reading conversation' }
   const activity = snapshot.backendStatus?.activity
   const generating = activity?.state === 'generating' || snapshot.requestStage === 'generating'
-  const tps = rate?.state === 'live' && Number.isFinite(rate.tps) && rate.tps > 0 ? rate.tps : null
+  const tps = activity?.tok_s ?? (rate?.state === 'live' && Number.isFinite(rate.tps) && rate.tps > 0 ? rate.tps : null)
   if (generating || (!activity && !snapshot.requestStage && tps !== null)) {
-    const count = Number.isFinite(activity?.generated) ? ` · ${activity.generated.toLocaleString('en-US')} tokens` : ''
+    const output = snapshot.summaryOutput?.estimated === false ? snapshot.summaryOutput
+      : isTokenCount(activity?.generated) ? { tokens: activity.generated } : snapshot.summaryOutput
+    const count = summaryTokenLabel(output)
     return { label: `Compacting · writing summary${count}${tps === null ? '' : ` · ${tps.toFixed(1)} TPS`}` }
   }
   return { label: 'Compacting · preparing summary' }
@@ -127,7 +196,13 @@ export function compactionLifecycle(entries) {
     if (event.type === 'compaction/start' && id) {
       open.set(id, {id, phase:'compacting', startedAt:event.time})
     } else if (event.type === 'compaction/summary' && open.has(id)) {
-      open.set(id, {...open.get(id),phase:'saving-summary'})
+      const { shadowedTokenCount } = event.data
+      open.set(id, {
+        ...open.get(id),
+        phase: 'saving-summary',
+        ...(isTokenCount(shadowedTokenCount) && { shadowedTokens: shadowedTokenCount }),
+        ...savedSummaryTokens(event.data),
+      })
     } else if (event.type === 'compaction/end' && open.has(id)) {
       finished = {...open.get(id),phase:event.data.error ? 'compaction-error' : 'compacted',finishedAt:event.time}
       open.delete(id)
@@ -138,6 +213,46 @@ export function compactionLifecycle(entries) {
 
 export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) {
   const h = React.createElement
+
+  function GpuModelStatus() {
+    const [snapshot, setSnapshot] = React.useState(undefined)
+    React.useEffect(() => {
+      let active = true
+      let timer
+      const controller = new AbortController()
+      const poll = async () => {
+        try {
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])
+          const data = await requestLocalModels(fetchImpl, { signal })
+          if (active) setSnapshot(data)
+        } catch {
+          if (active) setSnapshot(null)
+        } finally {
+          if (active) timer = setTimeout(poll, localModelPollMs)
+        }
+      }
+      void poll()
+      return () => { active = false; clearTimeout(timer); controller.abort() }
+    }, [])
+
+    const { state, label, title } = gpuModelView(snapshot)
+    return h('div', {
+      role: 'status', 'data-maya-gpu-model': state, title: title || label,
+      style: {
+        display: 'flex', alignItems: 'center', gap: 7, minHeight: 22, width: '100%',
+        maxWidth: 'var(--dsh-composer-card-max-width)', boxSizing: 'border-box',
+        padding: '0 12px', margin: '0 auto 3px', fontFamily: 'var(--dsw-font-family)',
+        color: 'var(--dsw-alias-label-primary)', fontSize: 12, lineHeight: '20px',
+      },
+    },
+    h('span', { 'aria-hidden': true, style: {
+      flex: '0 0 6px', height: 6, borderRadius: '50%',
+      background: state === 'ready' ? 'var(--dsw-alias-state-business-primary, currentColor)' : 'transparent',
+      border: state === 'ready' ? 0 : '1px solid currentColor',
+      boxSizing: 'border-box',
+    } }),
+    h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label))
+  }
 
   function SwitchCard({ sessionId, useSession }) {
     const running = useSession(value => value.running)
@@ -176,6 +291,7 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
           })
           if (!response.ok) throw new Error(`status endpoint returned HTTP ${response.status}`)
           let data = await response.json()
+          if (active && data?.sessionId === sessionId && data.scopedStream) setSnapshot(data)
           if (!data || data.sessionId !== sessionId) {
             try {
               const global = await fetchImpl(ROUTE, { cache: 'no-store', signal: controller.signal })
@@ -221,15 +337,19 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
 
     const compacting = compaction && ['compacting', 'saving-summary'].includes(compaction.phase)
     const recentCompaction = compaction?.finishedAt && clock - compaction.finishedAt < 5000
-    const progress = compacting ? compactionProgress(compaction.phase, snapshot, rate) : null
-    const prefill = compacting ? progress.prefill : running && !recentCompaction ? prefillView(snapshot) : null
-    const visible = prefill || compacting || recentCompaction || showSessionStatus(snapshot, sessionId, running)
+    const progress = compacting || recentCompaction
+      ? compactionProgress(compaction.phase, snapshot, rate, compaction) : null
+    const prefill = compacting ? progress.prefill
+      : running && !recentCompaction && snapshot?.scopedActivity === true ? prefillView(snapshot) : null
+    const serving = snapshot?.phase === 'serving' || snapshot?.phase === 'ready'
+    const requestLabel = running && serving ? requestProgressLabel(snapshot) : null
+    const switching = !serving && !snapshot?.observed && showSessionStatus(snapshot, sessionId, running)
+    const visible = prefill || compacting || recentCompaction || requestLabel || switching
     if (!visible) return null
 
     const status = snapshot || {}
     const phase = compacting || recentCompaction ? compaction.phase : prefill ? 'prefill' : status.phase
-    const serving = phase === 'serving'
-    const done = phase === 'ready' || serving || phase === 'compacted'
+    const done = phase === 'ready' || phase === 'compacted'
     const failed = phase === 'error' || phase === 'compaction-error'
     const waiting = phase === 'waiting-for-active-request'
     const blockers = [...new Set(status.blockingSessionIds || [])]
@@ -261,9 +381,8 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
     }
 
     const textColor = failed ? 'var(--danger, #ef6262)' : 'var(--dsw-alias-label-primary)'
-    const requestLabel = running && (serving || phase === 'ready') ? requestProgressLabel(status, rate) : null
-    const phaseLabel = compacting ? progress.label : phase === 'compacted' ? 'Compaction finished'
-      : phase === 'compaction-error' ? 'Compaction failed' : prefill ? prefill.label
+    const phaseLabel = compacting || phase === 'compacted' ? progress.label
+      : phase === 'compaction-error' ? 'Compaction failed' : prefill ? prefillStatusLabel(prefill, snapshot?.scopedActivity === true)
         : requestLabel || phaseLabels[phase] || 'Waiting for backend status'
     const duration = compaction && (compacting || recentCompaction) ? (compaction.finishedAt || clock) - compaction.startedAt : done || failed ? Math.max(0, (status.finishedAt || Date.now()) - (status.startedAt || Date.now())) : elapsed
 
@@ -279,7 +398,7 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
     },
       h('style', null, '[data-chat-running]{display:none!important}@keyframes maya-switch-travel{0%{transform:translateX(-110%)}100%{transform:translateX(285%)}}@media(prefers-reduced-motion:reduce){[data-maya-model-switch] i{animation:none!important}}'),
       prefill?.percent != null ? h('span', {
-        role: 'progressbar', 'aria-label': compacting ? 'Compaction prefill' : 'Prefill - shared engine',
+        role: 'progressbar', 'aria-label': compacting ? 'Compaction prefill' : 'Prompt prefill',
         'aria-valuemin': 0, 'aria-valuemax': prefill.total, 'aria-valuenow': prefill.processed,
         'aria-valuetext': compacting ? phaseLabel : `${prefill.processed} / ${prefill.total} tokens`,
         style: { width: 42, height: 3, borderRadius: 4, overflow: 'hidden', flex: '0 0 auto', background: 'var(--dsw-alias-border-l2)' },
@@ -294,10 +413,16 @@ export function mount(React, slots, remoteSession, fetchImpl = fetch, sessions) 
     )
   }
 
-  slots.inject('conversation.input.dock', () => slots.register({
-    name: 'conversation.input.dock', id: 'maya-model-switch-card', order: -20,
-    label: 'Live local-model switch status',
-  }, SwitchCard))
+  slots.inject('conversation.input.dock', () => {
+    slots.register({
+      name: 'conversation.input.dock', id: 'maya-gpu-model-status', order: -21,
+      label: 'GPU model status',
+    }, GpuModelStatus)
+    slots.register({
+      name: 'conversation.input.dock', id: 'maya-model-switch-card', order: -20,
+      label: 'Live local-model switch status',
+    }, SwitchCard)
+  })
 }
 
 export const pollIntervalMs = POLL_MS

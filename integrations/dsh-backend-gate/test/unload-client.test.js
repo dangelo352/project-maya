@@ -45,6 +45,17 @@ test('idle sessions still expose ready action; all actual backend states are lab
   assert.equal(unloadView(snapshot('ready', { backends: [{ backend: 'cloud', state: 'ready' }] })).visible, false)
 })
 
+test('a loaded Lysios route alone makes the full unload action available', () => {
+  const idle = snapshot('unloaded', { backends: [{ backend: 'strata-qwen4-lysios', state: 'ready' }] })
+  const ready = unloadView(idle)
+  assert.equal(ready.visible, true)
+  assert.equal(ready.disabled, false)
+  assert.equal(ready.label, 'Strata Lysios: ready')
+  const success = unloadView({ ...idle, backends: [{ backend: 'strata-qwen4-lysios', state: 'unloaded' }] },
+    { notice: { kind: 'success', mode: 'full', at: 100 }, now: 101 })
+  assert.equal(success.label, 'Fully unloaded · model RAM released')
+})
+
 test('active, pending, transitioning and unloading disable control without canceling work', () => {
   for (const extra of [{ activeRequests: 1 }, { pendingRequests: 1 }, { backendBusy: true }, { transitioning: true }, { unload: { phase: 'unloading' } }]) {
     const view = unloadView(snapshot('ready', extra))

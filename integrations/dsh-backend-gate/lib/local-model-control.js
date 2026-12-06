@@ -1,5 +1,7 @@
+import { LOCAL_BACKEND_LABELS } from './local-backend-labels.js'
+
 export const LOCAL_MODEL_ROUTE = '/api/dsh-local-model'
-const BACKENDS = new Set(['all', 'qwen', 'maya', 'hyperinkling', 'jake-ai4'])
+const BACKENDS = new Set(['all', ...Object.keys(LOCAL_BACKEND_LABELS)])
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
 })

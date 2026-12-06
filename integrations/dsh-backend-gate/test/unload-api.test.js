@@ -13,7 +13,10 @@ function fixture() {
     ensure: async name => { calls.push(['ensure', name]); resident.add(name) },
     status: async name => name === 'qwen'
       ? { active_model: resident.has(name) ? 'qwen3.8-27b' : null, engine_pid: resident.has(name) ? 42 : null }
-      : name === 'maya' ? { status: 'ok', unloaded: !resident.has(name) } : { sleeping: !resident.has(name) },
+      : name === 'maya' ? { status: 'ok', unloaded: !resident.has(name) }
+        : name.startsWith('strata-qwen4') ? { status: 'ok', loaded: resident.has(name) }
+          : name === 'jake-ai4' ? { state: resident.has(name) ? 'ready' : 'unloaded' }
+            : { sleeping: !resident.has(name) },
   }
   const gate = new BackendGate({ clients })
   gate.currentBackend = 'qwen'
@@ -30,7 +33,10 @@ test('status is read-only and reports actual unloaded and sleeping backends', as
   assert.equal(response.headers.get('cache-control'), 'no-store')
   const data = await response.json()
   assert.equal(data.csrfToken, TEST_TOKEN)
-  assert.deepEqual(Object.fromEntries(data.backends.map(item => [item.backend, item.state])), { qwen: 'ready', maya: 'unloaded', hyperinkling: 'sleeping' })
+  assert.deepEqual(Object.fromEntries(data.backends.map(item => [item.backend, item.state])), {
+    qwen: 'ready', maya: 'unloaded', hyperinkling: 'sleeping', 'strata-qwen4': 'unloaded',
+    'strata-qwen4-fused': 'unloaded', 'strata-qwen4-lysios': 'unloaded', 'strata-qwen4-dealign': 'unloaded', 'jake-ai4': 'unloaded',
+  })
   assert.deepEqual(f.calls, [])
 })
 test('explicit unload clears residency and next inference reloads automatically', async () => {
@@ -43,6 +49,20 @@ test('explicit unload clears residency and next inference reloads automatically'
   const release = await f.gate.acquire('hyperqwen-local', 'session-a', 'qwen3.8-27b')
   assert.deepEqual(f.calls, [['unload', 'qwen'], ['ensure', 'qwen']])
   release()
+})
+
+test('full unload accepts Lysios alone or through the desktop menu scope', async () => {
+  for (const backend of ['strata-qwen4-lysios', 'all']) {
+    const f = fixture()
+    f.resident.clear()
+    f.resident.add('strata-qwen4-lysios')
+    f.gate.currentBackend = 'strata-qwen4-lysios'
+    const response = await f.handle(request({ backend, mode: 'full' }))
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { ok: true, status: 'unloaded', unloaded: ['strata-qwen4-lysios'] })
+    assert.deepEqual(f.calls, [['unload', 'strata-qwen4-lysios']])
+    assert.equal(f.gate.currentBackend, null)
+  }
 })
 test('all backends can be unloaded while cloud and unknown provider requests remain unaffected', async () => {
   const f = fixture()

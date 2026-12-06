@@ -61,6 +61,21 @@ test('Maya summary drops arbitrary fields and invalid numeric readings; other ba
   assert.deepEqual(summarizeBackendStatus('hyperinkling', { sleeping: true }), { state: 'sleeping' })
 })
 
+test('Dealign exposes native batch prefill counts when only one slot can own the sample', () => {
+  const live = { state: 'reading', generated: 0, prompt_read: null, prompt_total: null, slots: [
+    { state: 'idle' },
+    { state: 'reading', prompt_read: 28_200, prompt_tokens: 64_000 },
+  ] }
+  const status = { status: 'ok', loaded: true, live }
+  const one = summarizeBackendStatus('strata-qwen4-dealign', status)
+  assert.equal(prefillView({ backendStatus: one }).label, 'Prefill 28K / 64K')
+  const two = summarizeBackendStatus('strata-qwen4-dealign', {
+    ...status, live: { ...live, slots: [...live.slots, { state: 'decoding' }] },
+  })
+  assert.equal(two.activity.prompt_read, null)
+  assert.equal(two.activity.prompt_total, null)
+})
+
 test('prefill uses actual processed/total and remaining measured rate without subtracting reuse twice', () => {
   const view = prefillView(snapshot())
   assert.equal(view.processed, 6144)
@@ -148,39 +163,37 @@ test('the compaction card renders a measured bar and shows percentage and prefil
   } finally { ui.cleanup() }
 })
 
-for (const globalFallback of [false, true]) test(`rendered prefill overrides TPS with a real progressbar (global fallback: ${globalFallback})`, async () => {
-  const calls = []
-  const ui = host(async (url, options) => {
-    calls.push([url, options])
-    if (url === '/api/dsh-server-tps') return response({ state: 'live', tps: 99 })
-    if (url.includes('?')) return response(globalFallback ? null : snapshot())
-    return response(snapshot(live(), { sessionId: 'other' }))
-  })
+test('rendered session prefill shows the measured progress and speed', async () => {
+  const ui = host(async url => response(url === '/api/dsh-server-tps'
+    ? { state: 'live', tps: 99 } : snapshot(live(), { scopedActivity: true })))
   try {
     ui.render(); await settle()
     const tree = ui.render()
     assert.equal(tree.props['data-maya-model-switch'], 'prefill')
     const bar = tree.children.find(child => child?.props?.role === 'progressbar')
-    assert.equal(bar.props['aria-valuemin'], 0)
-    assert.equal(bar.props['aria-valuemax'], 10000)
+    assert.equal(bar.props['aria-label'], 'Prompt prefill')
     assert.equal(bar.props['aria-valuenow'], 6144)
-    assert.match(bar.props['aria-label'], /shared engine/)
+    assert.equal(bar.props['aria-valuemax'], 10000)
     assert.equal(bar.children[0].props.style.width, '61.44%')
-    assert.equal(bar.children[0].props.style.animation, undefined)
-    const label = tree.children.find(child => child?.type === 'span' && child.props.role !== 'progressbar')
-    assert.match(label.children[0], /Prefill 6K \/ 10K - ETA 4s/)
-    assert.doesNotMatch(label.children[0], /99|generating|shared engine/)
-    assert.match(tree.props.title, /6144 \/ 10000 tokens/)
-    assert.match(tree.props.title, /shared across sessions/)
     assert.equal(bar.props['aria-valuetext'], '6144 / 10000 tokens')
-    assert.equal(calls.some(([url]) => url === '/api/dsh-model-switch-status'), globalFallback)
-    assert.ok(calls.every(([, options]) => options.cache === 'no-store'))
   } finally { ui.cleanup() }
 })
 
+for (const globalFallback of [false, true]) test('another request cannot show a progress card during a running chat (' + globalFallback + ')', async () => {
+  const activity = live()
+  const ui = host(async url => {
+    if (url === '/api/dsh-server-tps') return response({ state: 'live', tps: 162 })
+    if (url.includes('?')) return response(globalFallback ? null : snapshot(activity, { scopedStream: true, scopedActivity: false }))
+    return response(snapshot(activity, { sessionId: 'other' }))
+  })
+  try {
+    ui.render(); await settle()
+    assert.equal(ui.render(), null)
+  } finally { ui.cleanup() }
+})
 test('rendered reading state with missing totals suppresses TPS without fake progress or ETA', async () => {
   const ui = host(async url => response(url === '/api/dsh-server-tps'
-    ? { state: 'live', tps: 99 } : snapshot(live({ prompt_total: null }))))
+    ? { state: 'live', tps: 99 } : snapshot(live({ prompt_total: null }), { scopedActivity: true })))
   try {
     ui.render(); await settle()
     const tree = ui.render()
@@ -203,42 +216,33 @@ test('large prefill label is compact while counts and ETA remain real', () => {
   assert.equal(prefillView(snapshot(live({ prompt_read: 25, prompt_total: 100 }))).label, 'Prefill 25 / 100 - ETA 1s')
 })
 
-for (const globalFallback of [false, true]) test(`idle chats hide shared prefill and stopping hides it immediately (global fallback: ${globalFallback})`, async () => {
-  const ui = host(async url => {
-    if (url === '/api/dsh-server-tps') return response({ state: 'live', tps: 99 })
-    if (url.includes('?')) return response(globalFallback ? null : snapshot())
-    return response(snapshot(live(), { sessionId: 'other' }))
-  }, false)
+test('a stopped chat hides its previous prefill immediately', async () => {
+  const ui = host(async url => response(url === '/api/dsh-server-tps'
+    ? { state: 'live', tps: 162 } : snapshot(live(), { scopedActivity: true })))
   try {
     ui.render(); await settle()
-    assert.equal(ui.render(), null)
-    assert.equal(ui.render(true).props['data-maya-model-switch'], 'prefill')
+    assert.equal(ui.render().props['data-maya-model-switch'], 'prefill')
     assert.equal(ui.render(false), null)
   } finally { ui.cleanup() }
 })
 
-for (const state of ['idle', 'unknown', undefined]) test(`ready waiting copy replaces misleading token message (activity: ${state})`, async () => {
+test('ordinary decode leaves throughput to the TPS counter', async () => {
   const ui = host(async url => response(url === '/api/dsh-server-tps'
-    ? (state ? { state: 'live', tps: 99 } : { state: 'unavailable' })
-    : snapshot(state ? live({ state }) : null)))
+    ? { state: 'live', tps: 162 } : snapshot(live({ state: 'generating' }), {
+      scopedActivity: true, scopedStream: true, requestStage: 'generating',
+    })))
   try {
     ui.render(); await settle()
-    const tree = ui.render()
-    const label = tree.children.find(child => child?.type === 'span')
-    assert.equal(label.children[0], 'Model ready')
+    assert.equal(ui.render(), null)
   } finally { ui.cleanup() }
 })
 
-
-for (const activity of [live({ state: 'generating' }), null]) test(`real decode TPS still displays (activity: ${activity?.state || 'unavailable'})`, async () => {
+test('a scoped queue can still explain why output has not started', async () => {
   const ui = host(async url => response(url === '/api/dsh-server-tps'
-    ? { state: 'live', tps: 162 } : snapshot(activity, { scopedActivity: true, requestStage: 'generating' })))
+    ? { state: 'idle' } : snapshot(null, { scopedStream: true, requestStage: 'queued' })))
   try {
     ui.render(); await settle()
-    const tree = ui.render()
-    const label = tree.children.find(child => child?.type === 'span')
-    assert.equal(label.children[0], 'Generating \u00b7 162.0 TPS')
-    assert.match(tree.props.title, /shared across sessions/)
-    assert.equal(tree.children.some(child => child?.props?.role === 'progressbar'), false)
+    const label = ui.render().children.find(child => child?.children?.[0] === 'Queued at model server')
+    assert.ok(label)
   } finally { ui.cleanup() }
 })

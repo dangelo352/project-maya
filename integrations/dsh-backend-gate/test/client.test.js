@@ -1,6 +1,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canStopForSwitch, statusUrl, observedSnapshot, prefillView, showSessionStatus } from '../client-src.js'
+import { canStopForSwitch, gpuModelView, statusUrl, observedSnapshot, prefillView, showSessionStatus } from '../client-src.js'
+
+test('GPU status shows resident weights even when DSH has selected a different backend', () => {
+  const fused = { backend: 'strata-qwen4-fused', state: 'ready', model: 'qwen4-35b-a3b-openuncensored-iq4-xs' }
+  const snapshot = { currentBackend: 'qwen', backends: [fused, { backend: 'qwen', state: 'parked', model: 'qwen3.8' }] }
+  assert.equal(gpuModelView(snapshot).label, 'On GPU · Qwen 4 35B OpenUncensored IQ4_XS')
+  snapshot.backends[1].state = 'loading'
+  assert.match(gpuModelView(snapshot).label, /Loading qwen3\.8$/)
+  fused.state = 'unloaded'
+  assert.equal(gpuModelView(snapshot).label, 'Loading on GPU · qwen3.8')
+  snapshot.backends[1].state = 'parked'
+  assert.equal(gpuModelView(snapshot).label, 'No DSH model on GPU')
+  snapshot.backends[1].state = 'unknown'
+  assert.equal(gpuModelView(snapshot).state, 'unavailable')
+  assert.equal(gpuModelView(null).state, 'unavailable')
+  assert.equal(gpuModelView(undefined).state, 'checking')
+})
 
 test('an idle chat does not show another chat loading a model', () => {
   const shared = observedSnapshot({

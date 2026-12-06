@@ -5,7 +5,7 @@ import { Script } from 'node:vm'
 const PACKAGE_ID = '@maya/dsh-backend-gate'
 const result = await build({
   entryPoints: ['client-entry.js'], bundle: true, format: 'cjs', platform: 'browser',
-  target: 'es2022', external: ['react'], write: false, logLevel: 'silent',
+  target: 'es2022', external: ['react', 'react-dom'], write: false, logLevel: 'silent',
 })
 const body = result.outputFiles[0].text
 const bundle = `window.__ModuleLoader__.load({\n`
@@ -23,22 +23,27 @@ const box = { registration: null }
 const fakeWindow = { __ModuleLoader__: { load: value => { box.registration = value } } }
 const fakeReact = {
   createElement: () => null,
-  useState: value => [value, () => {}],
+  useState: value => [typeof value === 'function' ? value() : value, () => {}],
   useEffect: () => {},
   useRef: value => ({ current: value }),
+  useId: () => 'mesh-smoke-popover',
 }
 new Script(bundle).runInNewContext({
   window: fakeWindow,
   fetch: async () => ({ ok: true, json: async () => null }),
-  require: id => id === 'react' ? fakeReact : (() => { throw new Error(`unexpected external ${id}`) })(),
+  require: id => id === 'react' ? fakeReact : id === 'react-dom' ? { createPortal: () => null } : (() => { throw new Error(`unexpected external ${id}`) })(),
 })
 if (box.registration?.id !== PACKAGE_ID) throw new Error('client module registration id mismatch')
-const face = box.registration.factory(id => id === 'react' ? fakeReact : (() => { throw new Error(`unexpected external ${id}`) })())
+const face = box.registration.factory(id => id === 'react' ? fakeReact : id === 'react-dom' ? { createPortal: () => null } : (() => { throw new Error(`unexpected external ${id}`) })())
 if (face.name !== 'maya-model-switch-card' || typeof face.apply !== 'function') {
   throw new Error('client bundle does not expose the DSH client plugin face')
 }
 const registeredSlots = new Set()
-const expectedSlots = { 'maya-model-switch-card': 'conversation.input.dock', 'maya-model-unload': 'conversation.input.model.options' }
+const expectedSlots = {
+  'maya-gpu-model-status': 'conversation.input.dock',
+  'maya-model-switch-card': 'conversation.input.dock',
+  'maya-model-unload': 'conversation.input.model.options',
+}
 face.apply({
   inject(names, callback) {
     if (JSON.stringify(names) !== JSON.stringify(['slots', 'sessions'])) throw new Error('unexpected client injection')
@@ -59,7 +64,7 @@ face.apply({
     })
   },
 })
-if (registeredSlots.size !== 2) throw new Error('client plugin did not register the composer card and model-menu control')
+if (registeredSlots.size !== Object.keys(expectedSlots).length) throw new Error('client plugin did not register the composer status and model-menu controls')
 if (!checkOnly) {
   mkdirSync('lib', { recursive: true })
   writeFileSync('lib/client.js', bundle)

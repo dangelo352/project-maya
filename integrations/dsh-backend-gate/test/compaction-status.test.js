@@ -45,6 +45,64 @@ test('providers without engine telemetry still show the summary stream phase', (
     'Compacting · writing summary')
 })
 
+test('mixed slots show the session summary count without using global prefill, output, or rates', () => {
+  const summary = { scopedStream: true, scopedActivity: false, requestStage: 'generating',
+    summaryOutput: { tokens: 1200, estimated: true },
+    backendStatus: { activity: { state: 'reading', prompt_read: 25, prompt_total: 100, generated: 9900 } } }
+  const rate = { state: 'live', tps: 999 }
+  assert.deepEqual(compactionProgress('compacting', summary, rate), {
+    label: 'Compacting · writing summary · ≈1,200 tokens',
+  })
+  assert.equal(compactionProgress('compacting', {
+    ...summary, summaryOutput: { tokens: 1225, estimated: false },
+  }, rate).label, 'Compacting · writing summary · 1,225 tokens')
+  assert.equal(compactionProgress('compacting', {
+    ...summary, summaryOutput: { ...summary.summaryOutput, estimatedTps: 58.2 },
+  }, rate).label, 'Compacting · writing summary · ≈1,200 tokens · ≈58 TPS')
+})
+
+test('solo compaction uses native decode speed when aggregate arm telemetry is unavailable', () => {
+  const snapshot = { scopedStream: true, scopedActivity: true, requestStage: 'generating',
+    backendStatus: { activity: { state: 'generating', generated: 1200, tok_s: 151.6 } } }
+  assert.equal(compactionProgress('compacting', snapshot, null).label,
+    'Compacting · writing summary · 1,200 tokens · 151.6 TPS')
+})
+
+test('durable compaction events supply final summary and compacted token amounts', () => {
+  const start = event('compaction/start', 1000)
+  const summary = event('compaction/summary', 2000, 'c1', {
+    shadowedTokenCount: 78250, usage: { outputTokens: 1234 },
+  })
+  const saving = compactionLifecycle([start, summary])
+  assert.equal(compactionProgress(saving.phase, null, null, saving).label,
+    'Saving conversation summary · 1,234 tokens')
+  const finished = compactionLifecycle([start, summary, event('compaction/end', 3000)])
+  assert.equal(compactionProgress(finished.phase, null, null, finished).label,
+    'Compaction finished · ≈78,250 tokens compacted · 1,234 summary tokens')
+})
+
+test('legacy Dealign summary events retain a labeled estimate when usage is absent', () => {
+  const start = event('compaction/start', 1000)
+  const summary = event('compaction/summary', 2000, 'c1', {
+    provider: 'strata-qwen4-dealign-local', shadowedTokenCount: 51_200,
+    summary: [{ type: 'text', text: 'A short summary.' }],
+  })
+  const saving = compactionLifecycle([start, summary])
+  assert.equal(compactionProgress(saving.phase, null, null, saving).label, 'Saving conversation summary · ≈4 tokens')
+  const finished = compactionLifecycle([start, summary, event('compaction/end', 3000)])
+  assert.equal(compactionProgress(finished.phase, null, null, finished).label,
+    'Compaction finished · ≈51,200 tokens compacted · ≈4 summary tokens')
+})
+
+test('a transient error preserves the most recent count only for the current compaction', () => {
+  const snapshot = { backend: 'strata-qwen4-dealign', startedAt: 1200, statusUnavailable: true,
+    scopedStream: true, summaryOutput: { tokens: 920, estimated: true } }
+  assert.equal(compactionProgress('compacting', snapshot, null, { startedAt: 1000 }).label,
+    'Compacting · last reported · ≈920 tokens')
+  assert.equal(compactionProgress('compacting', snapshot, null, { startedAt: 1800 }).label,
+    'Compacting · waiting for summary progress')
+})
+
 test('vLLM samples require a fresh timestamp within the active stream and valid counters', () => {
   const sample = { state: 'reading', updatedAt: 1000, prompt_read: 120, prompt_total: 200, prefill_tok_s_mean: 320 }
   assert.equal(validatePrefill(sample, 900, 2000).prefill_tok_s_mean, 320)
