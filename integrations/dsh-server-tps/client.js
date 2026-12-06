@@ -48,7 +48,7 @@ var POLL_MS = 1e3;
 var STALE_MS = 3200;
 var ROUTE = "/api/dsh-server-tps";
 function formatPill(snapshot, now = Date.now()) {
-  if (!snapshot || !Number.isFinite(snapshot.timestamp) || !Number.isFinite(snapshot.tps)) {
+  if (!snapshot || snapshot.state === "unavailable" || !Number.isFinite(snapshot.timestamp) || !Number.isFinite(snapshot.tps)) {
     return { text: "TPS unavailable", state: "unavailable", title: "Inference token counter unavailable" };
   }
   const age = now - snapshot.timestamp;
@@ -58,8 +58,8 @@ function formatPill(snapshot, now = Date.now()) {
   const speed = snapshot.tps.toFixed(1);
   return {
     text: `${speed} TPS`,
-    state: snapshot.state === "unavailable" ? "unavailable" : snapshot.state,
-    title: "Live generated tokens per second from local engines (Qwen counter window; Maya native decode window). Excludes prompt prefill; shared across chats."
+    state: snapshot.state,
+    title: "Live output tokens per second from local engines. Shared across chats."
   };
 }
 function mount(React2, slots, fetchImpl = fetch) {

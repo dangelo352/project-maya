@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EngineTokenRate, METRIC_SOURCES, parseGeneratedTokens, parseMayaRate, createSnapshotHandler, apply } from '../index.js'
+import { EngineTokenRate, METRIC_SOURCES, configuredSources, parseGeneratedTokens, parseMayaRate, createSnapshotHandler, apply } from '../index.js'
 import { formatPill, pollIntervalMs } from '../client-src.js'
 
 test('parses exact generated-token counters for vLLM and Maya', () => {
@@ -69,6 +69,57 @@ test('Maya uses live decode, never prefill or completion-total bursts', async ()
   assert.equal(parseMayaRate({}), null)
 })
 
+test('counts only decoding slots when another Strata slot is prefilling', async () => {
+  let live = {
+    state: 'reading', tok_s: null, prefill_tok_s_mean: 4300,
+    slots: [{ state: 'reading', tok_s: 4300 }, { state: 'decoding', tok_s: 46.7 },
+      { state: 'decoding', tok_s: 37.8 }, { state: 'decoding', tok_s: 37.4 }],
+  }
+  const source = METRIC_SOURCES.find(item => item.name === 'strata-qwen4-lysios')
+  assert.ok(source)
+  let now = 1000
+  let hardware = {}
+  const meter = new EngineTokenRate({ sources: [source], now: () => now,
+    fetchImpl: async () => Response.json({ live, hardware }) })
+  assert.equal((await meter.snapshot()).tps, 121.9, 'older engines can fall back to individual slot rates')
+  now += 1000
+  hardware = { tok_s: 155.2 }
+  assert.equal((await meter.snapshot()).tps, 155.2, 'use the rolling aggregate during concurrent prefill')
+  now += 1000
+  live = { state: 'generating', tok_s: 200, slots: [{ state: 'decoding', tok_s: 71.4 }, { state: 'decoding', tok_s: 49.2 }] }
+  assert.equal((await meter.snapshot()).tps, 200, 'prefer the current native window over sampled telemetry')
+  now += 1000
+  live = { state: 'reading', tok_s: 4300, slots: [{ state: 'reading', tok_s: 4300 }] }
+  assert.deepEqual(await meter.snapshot(), { tps: 0, timestamp: now, window_ms: 2000, state: 'idle' })
+  assert.equal(parseMayaRate({ live: { state: 'reading', slots: [{ state: 'decoding' }] } }), null)
+})
+
+test('all gated Strata engines publish decode TPS without profile-specific sources', async () => {
+  let time = 1000
+  let live = { state: 'reading', tok_s: 4300, prefill_tok_s_mean: 4300 }
+  let generated = 99
+  const sources = METRIC_SOURCES.filter(source => source.name.startsWith('strata-'))
+  assert.deepEqual(sources.map(source => new URL(source.url).port), ['18044', '18049', '18050', '18060'])
+  const rate = new EngineTokenRate({
+    sources, now: () => time,
+    fetchImpl: async url => url.includes(':18050/')
+      ? Response.json({ live })
+      : url.includes(':18049/') ? new Response(`vllm:generation_tokens_total ${generated}`)
+        : Response.json({ live: { state: 'unloaded' } }),
+  })
+  assert.equal((await rate.snapshot()).tps, 0)
+  time += 1000
+  live = { state: 'generating', tok_s: 214.125, tok_s_mean: 206 }
+  generated += 60
+  assert.equal((await rate.snapshot()).tps, 274.1)
+  time += 1000
+  live = { state: 'unloaded', tok_s: null }
+  assert.equal((await rate.snapshot()).tps, 30)
+  assert.throws(() => configuredSources([{ url: 'https://remote.example/metrics' }]), /loopback/)
+  assert.equal(configuredSources([{ url: 'http://127.0.0.1:18049/metrics' }]).length, METRIC_SOURCES.length)
+  assert.equal(configuredSources([{ url: 'http://127.0.0.1:18052/metrics' }]).length, METRIC_SOURCES.length + 1)
+})
+
 test('drops counters spanning a long disconnected gap instead of showing a false burst', async () => {
   let time = 1000
   let output = 20
@@ -114,6 +165,7 @@ test('pill shows only measured TPS, including idle and unavailable states', () =
   const live = { timestamp: 10000, tps: 22.45, state: 'live', window_ms: 2000 }
   assert.equal(formatPill(live, 11000).text, '22.4 TPS')
   assert.equal(formatPill({ ...live, tps: 0, state: 'idle' }, 11000).text, '0.0 TPS')
+  assert.equal(formatPill({ ...live, tps: 0, state: 'unavailable' }, 11000).text, 'TPS unavailable')
   assert.equal(formatPill(null).text, 'TPS unavailable')
   assert.equal(formatPill(live, 14000).state, 'stale')
   assert.equal(pollIntervalMs, 1000)

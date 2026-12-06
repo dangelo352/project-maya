@@ -1,3 +1,5 @@
+import { STRATA_URLS } from '../dsh-backend-gate/lib/strata-endpoints.js'
+
 const ROUTE_PATH = '/api/dsh-server-tps'
 const WINDOW_MS = 2000
 const REQUEST_TIMEOUT_MS = 750
@@ -5,14 +7,29 @@ const REQUEST_TIMEOUT_MS = 750
 export const name = 'dsh-server-tps'
 export const inject = ['connection']
 
-// These are the local model servers installed in the desktop profile. Each
-// vLLM exposes continuously updated cumulative output counters; Maya exposes
-// a native live decode gauge. Neither counts arbitrary transport chunks.
+// These defaults follow engines across model swaps on the same endpoint.
 export const METRIC_SOURCES = Object.freeze([
   { name: 'qwen', url: 'http://127.0.0.1:18020/metrics', kind: 'vllm' },
   { name: 'maya', url: 'http://127.0.0.1:18022/metrics', kind: 'maya-live' },
   { name: 'inkling', url: 'http://127.0.0.1:18023/metrics', kind: 'vllm' },
+  ...Object.entries(STRATA_URLS).map(([name, url]) => ({ name, url: url + '/metrics', kind: 'auto' })),
 ])
+
+export function configuredSources(additional = []) {
+  const result = new Map(METRIC_SOURCES.map(source => [source.url, source]))
+  for (const source of additional) {
+    const url = new URL(source.url)
+    if (!['http:', 'https:'].includes(url.protocol)
+      || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+      || url.username || url.password || url.search || url.hash) {
+      throw new TypeError('TPS sources require a loopback metrics URL without credentials or query parameters')
+    }
+    const kind = source.kind ?? 'auto'
+    if (!['auto', 'live', 'maya-live', 'vllm'].includes(kind)) throw new TypeError('Unsupported TPS source kind')
+    result.set(url.href, { name: source.name ?? url.host, url: url.href, kind })
+  }
+  return [...result.values()]
+}
 
 export function parseGeneratedTokens(text, kind) {
   if (typeof text !== 'string') return null
@@ -32,15 +49,33 @@ export function parseGeneratedTokens(text, kind) {
   return found ? total : null
 }
 
-// Maya's Prometheus output total is committed on request completion, so its
-// delta is a burst, not live decode throughput. Use the engine's decode window.
-export function parseMayaRate(metrics) {
-  const live = metrics?.live
-  if (!live || !['reading', 'generating', 'idle', 'unloaded'].includes(live.state)) return null
-  if (live.state !== 'generating') return 0
-  return typeof live.tok_s === 'number' && Number.isFinite(live.tok_s) && live.tok_s >= 0
-    ? live.tok_s : null
+// Strata's headline phase follows one slot. Other slots may decode while it reads a prompt.
+function decoding(state) {
+  return state === 'decoding' || state === 'generating'
 }
+
+function finiteOutputRate(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+export function parseLiveRate(metrics) {
+  const live = metrics?.live
+  if (!live) return null
+  const rollingRate = decoding(live.state) ? finiteOutputRate(live.tok_s) : null
+  if (rollingRate !== null) return rollingRate
+
+  const active = Array.isArray(live.slots) ? live.slots.filter(slot => decoding(slot?.state)) : []
+  if (active.length) {
+    // Strata samples its rolling aggregate here even when the headline is reading another prompt.
+    const sampledRate = finiteOutputRate(metrics.hardware?.tok_s)
+    if (sampledRate > 0) return sampledRate
+    const rates = active.map(slot => finiteOutputRate(slot.tok_s)).filter(value => value !== null)
+    return rates.length ? rates.reduce((total, rate) => total + rate, 0) : null
+  }
+  return ['reading', 'idle', 'unloaded'].includes(live.state) ? 0 : null
+}
+
+export const parseMayaRate = parseLiveRate
 
 /** Reports native live output rates, using counter windows where supported. */
 export class EngineTokenRate {
@@ -67,11 +102,21 @@ export class EngineTokenRate {
     try {
       const response = await this.fetchImpl(source.url, {
         cache: 'no-store',
+        redirect: 'error',
         signal: AbortSignal.timeout(this.requestTimeoutMs),
       })
       if (!response.ok) return null
-      if (source.kind === 'maya-live') return parseMayaRate(await response.json())
-      return parseGeneratedTokens(await response.text(), source.kind)
+      if (source.kind === 'live' || source.kind === 'maya-live') {
+        const value = parseLiveRate(await response.json())
+        return value === null ? null : { value, counter: false }
+      }
+      const text = await response.text()
+      if (source.kind === 'auto' && text.trimStart().startsWith('{')) {
+        const value = parseLiveRate(JSON.parse(text))
+        return value === null ? null : { value, counter: false }
+      }
+      const value = parseGeneratedTokens(text, source.kind)
+      return value === null ? null : { value, counter: true }
     } catch {
       return null
     }
@@ -98,19 +143,21 @@ export class EngineTokenRate {
     let liveRate = 0
     for (let i = 0; i < this.sources.length; i += 1) {
       const source = this.sources[i]
-      const current = values[i]
-      if (current === null) continue
+      const reading = values[i]
+      if (!reading?.counter) this.lastBySource.delete(source.url)
+      if (reading === null) continue
       available += 1
-      if (source.kind === 'maya-live') {
-        liveRate += current
+      if (!reading.counter) {
+        liveRate += reading.value
         continue
       }
-      const previous = this.lastBySource.get(source.name)
+      const current = reading.value
+      const previous = this.lastBySource.get(source.url)
       // A counter reset means the backend restarted; establish a fresh
       // baseline rather than treating its lifetime total as newly generated.
       if (previous !== undefined && current >= previous.value
         && sampledAt - previous.at <= this.windowMs) delta += current - previous.value
-      this.lastBySource.set(source.name, { value: current, at: sampledAt })
+      this.lastBySource.set(source.url, { value: current, at: sampledAt })
     }
 
     if (this.lastSampleAt !== null && sampledAt > this.lastSampleAt) {
@@ -147,13 +194,16 @@ export function createSnapshotHandler(rate) {
     const snapshot = await rate.snapshot()
     return new Response(JSON.stringify(snapshot), {
       status: 200,
-      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      headers: {
+        'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store',
+        'x-dsh-tps-source-count': String(rate.sources.length),
+      },
     })
   }
 }
 
-export function apply(ctx) {
-  const rate = new EngineTokenRate()
+export function apply(ctx, config = {}) {
+  const rate = new EngineTokenRate({ sources: configuredSources(config.sources) })
   ctx.inject(['connection'], (connectionCtx) => {
     const fetchRegistry = connectionCtx.connection.fetch
     connectionCtx.effect(() => fetchRegistry.register({
